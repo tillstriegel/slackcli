@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Privacy fork (0.13.0-till.2)
+- Scope the retained browser capture helper to an explicitly selected workspace and trusted client origin; automatic browser login remains disabled.
+- Handle ambiguous session cookies and bounded CDP event dispatch without exposing raw protocol errors.
+- Allow the linked-issue check to pass when GitHub Issues are disabled, and repair the source-installation link.
+
 ### Privacy fork (0.13.0-till.1)
 - Accept rotating standard access tokens without changing their bytes or bot/user type; keep refresh and browser tokens out of standard login.
 - Block SDK compound and legacy file upload helpers before file access; retain the validated external-upload path.

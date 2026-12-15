@@ -217,7 +217,7 @@ policy. No background check, cache read/write or environment override exists.
 
 Release, Homebrew, Pages and Sonar jobs have an original-repository guard.
 They do not publish inherited destinations from this fork. Unit-test failures
-block `test.yml`. The CLI version comes from `package.json` (`0.13.0-till.1`).
+block `test.yml`. The CLI version comes from `package.json` (`0.13.0-till.2`).
 The exact Axios 1.20.0 override is lockfile-bound; all development installs use
 `--ignore-scripts`, including frozen verification installs. No real account,
 Keychain or browser session is needed for testing. See [PRIVACY.md](../../PRIVACY.md).

@@ -1,4 +1,4 @@
-> **Privacy fork (`0.13.0-till.1`)**: read [PRIVACY.md](PRIVACY.md). Automatic browser login and upstream updates are disabled. Logs are opt-in. Build this fork locally; upstream packages do not include these changes.
+> **Privacy fork (`0.13.0-till.2`)**: read [PRIVACY.md](PRIVACY.md). Automatic browser login and upstream updates are disabled. Logs are opt-in. Build this fork locally; upstream packages do not include these changes.
 
 <div align="center">
 
