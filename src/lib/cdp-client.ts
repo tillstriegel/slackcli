@@ -14,13 +14,12 @@
  * `CdpSocket` seam so it unit-tests without a browser; `connectCdpSocket` is
  * the untestable transport edge and is deliberately kept to a few lines.
  *
- * Logging records method names, error messages and timings only. Command
+ * Logging records method names, outcomes and timings only. Command
  * `params` and `result`, and event payloads, are never logged: `Network.*`
  * traffic and cookie reads carry the session tokens this client exists to find.
  */
 
 import { getLogger } from '@logtape/logtape';
-import { errorMessageForLog } from './tildify.ts';
 
 const logger = getLogger(['slackcli', 'cdp']);
 
@@ -38,8 +37,8 @@ export interface CdpSession {
     method: string,
     params?: Record<string, unknown>
   ): Promise<T>;
-  /** Subscribe to a CDP event (e.g. `Network.requestWillBeSent`). */
-  on(method: string, handler: (params: any) => void): void;
+  /** Subscribe to a CDP event and return an idempotent unsubscribe function. */
+  on(method: string, handler: (params: any) => void): () => void;
   /** Reject every in-flight command and close the socket. Idempotent. */
   close(): void;
 }
@@ -80,7 +79,7 @@ export function createCdpSession(
   }
 
   const pending = new Map<number, Pending>();
-  const listeners = new Map<string, Array<(params: any) => void>>();
+  const listeners = new Map<string, Set<(params: any) => void>>();
   let nextId = 1;
   let closed = false;
 
@@ -105,9 +104,9 @@ export function createCdpSession(
       const entry = settle(msg.id);
       if (!entry) return;
       if (msg.error) {
-        const message = msg.error.message ?? 'unknown error';
-        logger.warn('CDP {method} failed: {error}', { method: entry.method, error: errorMessageForLog(message) });
-        entry.reject(new CdpError(entry.method, message));
+        // Protocol errors can echo the expression or URL sent to the browser.
+        logger.warn('CDP {method} failed', { method: entry.method });
+        entry.reject(new CdpError(entry.method, 'protocol error'));
       } else {
         entry.resolve(msg.result ?? {});
       }
@@ -117,7 +116,9 @@ export function createCdpSession(
     if (typeof msg.method === 'string') {
       const handlers = listeners.get(msg.method);
       if (!handlers) return;
-      for (const handler of handlers) {
+      // Additions wait for the next event. Cancellations take effect immediately.
+      for (const handler of [...handlers]) {
+        if (!handlers.has(handler)) continue;
         try {
           handler(msg.params ?? {});
         } catch {
@@ -145,6 +146,7 @@ export function createCdpSession(
   socket.onClose(() => {
     logger.debug('CDP socket closed by the browser');
     closed = true;
+    listeners.clear();
     rejectAll('socket closed');
   });
 
@@ -166,29 +168,29 @@ export function createCdpSession(
         pending.set(id, { resolve, reject, timer, method });
         try {
           socket.send(JSON.stringify({ id, method, params }));
-        } catch (err: any) {
+        } catch {
           settle(id);
-          logger.warn('CDP {method} could not be sent: {error}', {
-            method,
-            error: errorMessageForLog(err, 'send failed'),
-          });
-          reject(new CdpError(method, err?.message ?? 'send failed'));
+          logger.warn('CDP {method} could not be sent', { method });
+          reject(new CdpError(method, 'send failed'));
         }
       });
     },
 
-    on(method: string, handler: (params: any) => void): void {
-      const existing = listeners.get(method);
-      if (existing) {
-        existing.push(handler);
-      } else {
-        listeners.set(method, [handler]);
-      }
+    on(method, handler) {
+      const handlers = listeners.get(method) ?? new Set();
+      // Each subscription has its own identity, even for the same callback.
+      const listener = (params: any) => handler(params);
+      handlers.add(listener);
+      listeners.set(method, handlers);
+      return () => {
+        if (handlers.delete(listener) && handlers.size === 0) listeners.delete(method);
+      };
     },
 
     close(): void {
       if (closed) return;
       closed = true;
+      listeners.clear();
       rejectAll('session closed');
       try {
         socket.close();

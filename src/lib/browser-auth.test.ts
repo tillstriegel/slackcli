@@ -1,20 +1,20 @@
 import { afterEach, describe, expect, it } from 'bun:test';
+import { runInNewContext } from 'node:vm';
 import { resetSync, type LogRecord } from '@logtape/logtape';
 import { configureLogging } from './logger';
 import {
   captureSlackTokens,
-  extractWorkspacesFromLocalConfig,
-  extractXoxcFromPostData,
   extractXoxdFromCookies,
-  mergeWorkspaces,
-  slackOriginFromApiUrl,
   isSlackWorkspaceUrl,
   SLACK_CLIENT_URL,
 } from './browser-auth';
 import { isSafeStartUrl } from './browser-launcher';
 import type { CdpSession } from './cdp-client';
 
-// Anonymized bodies matching the three encodings Slack's web client uses.
+const ALPHA = 'https://alpha.slack.com';
+const CLIENT = 'https://app.slack.com';
+
+// Synthetic bodies must be ignored, even when their declared encoding matches.
 const MULTIPART_BODY =
   '------WebKitFormBoundaryAbc\r\n' +
   'Content-Disposition: form-data; name="token"\r\n\r\n' +
@@ -47,61 +47,27 @@ const LOCAL_CONFIG = JSON.stringify({
   },
 });
 
-describe('extractXoxcFromPostData', () => {
-  it('extracts a token from a multipart/form-data body', () => {
-    expect(extractXoxcFromPostData(MULTIPART_BODY)).toBe(
-      'xoxc-111222333-444555666-abcdefghij'
-    );
-  });
-
-  it('extracts a token from a JSON body', () => {
-    expect(extractXoxcFromPostData(JSON_BODY)).toBe('xoxc-json-test-111-222');
-  });
-
-  it('extracts a token from a urlencoded body', () => {
-    expect(extractXoxcFromPostData(URLENCODED_BODY)).toBe(
-      'xoxc-urlencoded-999-888'
-    );
-  });
-
-  it('extracts a urlencoded token that is not the first field', () => {
-    expect(extractXoxcFromPostData('channel=C1&token=xoxc-second-field-1')).toBe(
-      'xoxc-second-field-1'
-    );
-  });
-
-  it('returns null when the body carries no token', () => {
-    expect(extractXoxcFromPostData('channel=C123456&limit=100')).toBeNull();
-  });
-
-  it('returns null for an empty body', () => {
-    expect(extractXoxcFromPostData('')).toBeNull();
-  });
-
-  it('does not mistake an xoxb token for a browser token', () => {
-    expect(extractXoxcFromPostData('token=xoxb-bot-token-123')).toBeNull();
-  });
-});
-
 describe('extractXoxdFromCookies', () => {
+  const extract = (cookies: Parameters<typeof extractXoxdFromCookies>[0]) =>
+    extractXoxdFromCookies(cookies, 'https://foo.enterprise.slack.com');
   it('finds and decodes the d cookie', () => {
     const cookies = [
       { name: 'lc', domain: '.slack.com', value: '1770041685' },
       { name: 'd', domain: '.slack.com', value: 'xoxd-plain-token-123' },
     ];
-    expect(extractXoxdFromCookies(cookies)).toBe('xoxd-plain-token-123');
+    expect(extract(cookies)).toBe('xoxd-plain-token-123');
   });
 
   it('percent-decodes an encoded cookie value', () => {
     const cookies = [
       { name: 'd', domain: '.slack.com', value: 'xoxd-encoded%2Btoken%2Fwith%3Dspecial' },
     ];
-    expect(extractXoxdFromCookies(cookies)).toBe('xoxd-encoded+token/with=special');
+    expect(extract(cookies)).toBe('xoxd-encoded+token/with=special');
   });
 
   it('ignores a d cookie set on a non-Slack domain', () => {
     const cookies = [{ name: 'd', domain: '.example.com', value: 'xoxd-not-slack' }];
-    expect(extractXoxdFromCookies(cookies)).toBeNull();
+    expect(extract(cookies)).toBeNull();
   });
 
   // A substring test passes all of these; only a dot-anchored suffix rejects
@@ -112,63 +78,149 @@ describe('extractXoxdFromCookies', () => {
     'slack.com.evil.net',
     '.slack.com.attacker.io',
     'myslack.community',
+    '.slacK.com',
   ])('rejects a d cookie on look-alike domain %s', (domain) => {
-    expect(extractXoxdFromCookies([{ name: 'd', domain, value: 'xoxd-stolen' }])).toBeNull();
+    expect(extract([{ name: 'd', domain, value: 'xoxd-stolen' }])).toBeNull();
   });
 
   it('accepts the real parent domain and an enterprise subdomain', () => {
-    expect(extractXoxdFromCookies([{ name: 'd', domain: '.slack.com', value: 'xoxd-ok' }])).toBe('xoxd-ok');
+    expect(extract([{ name: 'd', domain: '.slack.com', value: 'xoxd-ok' }])).toBe('xoxd-ok');
     expect(
-      extractXoxdFromCookies([{ name: 'd', domain: 'foo.enterprise.slack.com', value: 'xoxd-ent' }])
+      extract([{ name: 'd', domain: 'foo.enterprise.slack.com', value: 'xoxd-ent' }])
     ).toBe('xoxd-ent');
   });
 
   it('returns null rather than throwing on a malformed percent-sequence', () => {
     // decodeURIComponent throws URIError here; the signature promises null.
     expect(() =>
-      extractXoxdFromCookies([{ name: 'd', domain: '.slack.com', value: 'xoxd-100%bad' }])
+      extract([{ name: 'd', domain: '.slack.com', value: 'xoxd-100%bad' }])
     ).not.toThrow();
     expect(
-      extractXoxdFromCookies([{ name: 'd', domain: '.slack.com', value: 'xoxd-100%bad' }])
+      extract([{ name: 'd', domain: '.slack.com', value: 'xoxd-100%bad' }])
     ).toBeNull();
   });
 
   it('ignores a d cookie whose value is not an xoxd token', () => {
     const cookies = [{ name: 'd', domain: '.slack.com', value: 'something-else' }];
-    expect(extractXoxdFromCookies(cookies)).toBeNull();
+    expect(extract(cookies)).toBeNull();
+  });
+
+  it.each([
+    '', 'xoxd-', 'xoxd-===', 'xoxd- ', 'xoxd-a b', 'xoxd-a%20b', 'xoxd-a%09', 'xoxd-a%0A',
+    'xoxd-a%00b', 'xoxd-a%3Bb', 'xoxd-a%2520b', 'xoxd-a,b', 'xoxd-a%ZZ',
+  ])('rejects malformed cookie fixture %#', value => {
+    expect(extract([{ name: 'd', domain: '.slack.com', value }])).toBeNull();
+  });
+
+  it('rejects ambiguous cookies in either order, including a malformed candidate', () => {
+    const parent = { name: 'd', domain: '.slack.com', value: 'xoxd-parent' };
+    for (const value of ['xoxd-other', parent.value, 'xoxd-', '', undefined, 'xoxd-%ZZ']) {
+      const scoped = { name: 'd', domain: 'foo.enterprise.slack.com', value };
+      expect(extract([parent, scoped])).toBeNull();
+      expect(extract([scoped, parent])).toBeNull();
+    }
+    expect(extract([parent, parent])).toBeNull();
+  });
+
+  const enterprise = { name: 'd', domain: '.enterprise.slack.com', value: 'xoxd-enterprise' };
+  const exact = { name: 'd', domain: 'foo.enterprise.slack.com', value: 'xoxd-exact' };
+
+  it('accepts a single applicable enterprise parent cookie', () => {
+    expect(extract([enterprise])).toBe(enterprise.value);
+    expect(extract([{ ...enterprise, domain: '.ENTERPRISE.SLACK.COM' }])).toBe(enterprise.value);
+  });
+
+  it.each(['.slack.com', exact.domain])('rejects an enterprise parent competing with %s', domain => {
+    const other = { ...exact, domain };
+    for (const value of [other.value, enterprise.value, 'xoxd-%ZZ', undefined]) {
+      const parent = { ...enterprise, value };
+      expect(extract([parent, other])).toBeNull();
+      expect(extract([other, parent])).toBeNull();
+    }
+  });
+
+  it('matches whole Slack labels and excludes unrelated domains', () => {
+    for (const domain of ['.com', '.prise.slack.com', '.bar.enterprise.slack.com', '.example.org']) {
+      const unrelated = { ...enterprise, domain };
+      expect(extract([unrelated])).toBeNull();
+      expect(extract([unrelated, exact])).toBe(exact.value);
+    }
+  });
+
+  it('ignores the enterprise parent for an ordinary workspace', () => {
+    const shared = { ...exact, domain: '.slack.com' };
+    expect(extractXoxdFromCookies([enterprise], ALPHA)).toBeNull();
+    expect(extractXoxdFromCookies([enterprise, shared], ALPHA)).toBe(shared.value);
+    expect(extractXoxdFromCookies([shared, { ...exact, domain: 'alpha.slack.com' }], ALPHA)).toBeNull();
+  });
+
+  it('limits host-only cookies to the exact host and respects an explicit domain scope', () => {
+    const parent = { ...enterprise, domain: 'enterprise.slack.com', hostOnly: true };
+    expect(extract([{ ...exact, hostOnly: true }, parent])).toBe(exact.value);
+    expect(extract([{ ...parent, domain: 'slack.com' }])).toBeNull();
+    expect(extract([{ ...parent, hostOnly: false }, exact])).toBeNull();
+    expect(extract([{ ...parent, hostOnly: false }])).toBe(enterprise.value);
+  });
+
+  it('treats a bare CDP domain as host-only when there is no explicit scope', () => {
+    for (const domain of ['slack.com', 'enterprise.slack.com']) {
+      const parent = { ...enterprise, domain };
+      expect(extract([parent])).toBeNull();
+      expect(extract([parent, exact])).toBe(exact.value);
+    }
+  });
+
+  it('fails closed on malformed parent scope', () => {
+    const invalid = { ...enterprise, hostOnly: 'false' as unknown as boolean };
+    expect(extract([invalid, exact])).toBeNull();
+    for (const domain of ['..enterprise.slack.com', '.enterprise.slack.com.', 'enterprise..slack.com']) {
+      expect(extract([{ ...enterprise, domain }, exact])).toBeNull();
+    }
   });
 
   it('returns null when no cookies are present', () => {
-    expect(extractXoxdFromCookies([])).toBeNull();
+    expect(extract([])).toBeNull();
   });
 });
 
-describe('extractWorkspacesFromLocalConfig', () => {
-  it('reads every team, deriving the URL from domain when url is absent', () => {
-    const workspaces = extractWorkspacesFromLocalConfig(LOCAL_CONFIG);
-    expect(workspaces).toHaveLength(2);
+// Exercise malformed client state through the same evaluated JS as capture.
+async function readConfig(raw: string, workspaceUrl = ALPHA) {
+  const page = syntheticPage([CLIENT], raw);
+  const result = await captureSlackTokens(page.session, {
+    workspaceUrl, now: advancingClock(), sleep: async () => {}, timeoutMs: 2000,
+  });
+  return result.ok ? result.workspaces : [];
+}
+
+describe('scoped localConfig', () => {
+  it('reads one selected team and derives its URL from domain when url is absent', async () => {
+    const workspaces = await readConfig(LOCAL_CONFIG);
+    expect(workspaces).toHaveLength(1);
     expect(workspaces[0]).toEqual({
       workspaceUrl: 'https://alpha.slack.com',
       xoxc: 'xoxc-alpha-token-111',
       teamId: 'T111',
       teamName: 'Alpha Team',
     });
-    expect(workspaces[1].workspaceUrl).toBe('https://beta.slack.com');
+    const beta = await readConfig(LOCAL_CONFIG, 'https://beta.slack.com');
+    expect(beta).toEqual([{ workspaceUrl: 'https://beta.slack.com', xoxc: 'xoxc-beta-token-222',
+      teamId: 'T222', teamName: 'Beta Team' }]);
   });
 
-  it('skips teams without a browser token', () => {
+  it('skips teams without a browser token', async () => {
     const raw = JSON.stringify({
-      teams: { T1: { id: 'T1', domain: 'a' }, T2: { id: 'T2', domain: 'b', token: 'xoxc-ok-1' } },
+      teams: { T1: { id: 'T1', domain: 'alpha' }, T2: { id: 'T2', domain: 'b', token: 'xoxc-ok-1' } },
     });
-    expect(extractWorkspacesFromLocalConfig(raw)).toHaveLength(1);
+    expect(await readConfig(raw, ALPHA)).toEqual([]);
+    expect(await readConfig(raw, 'https://b.slack.com')).toHaveLength(1);
   });
 
-  it('degrades to empty on malformed JSON rather than throwing', () => {
-    expect(extractWorkspacesFromLocalConfig('not json at all')).toEqual([]);
+  it('degrades to empty on malformed JSON rather than throwing', async () => {
+    expect(await readConfig('not json at all')).toEqual([]);
   });
 
-  it('degrades to empty when the teams key is missing', () => {
-    expect(extractWorkspacesFromLocalConfig('{"other":true}')).toEqual([]);
+  it('degrades to empty when the teams key is missing', async () => {
+    expect(await readConfig('{"other":true}')).toEqual([]);
   });
 
   // localStorage is only as trustworthy as whatever page the browser has
@@ -180,16 +232,16 @@ describe('extractWorkspacesFromLocalConfig', () => {
     ['the client host itself', 'https://app.slack.com'],
     ['a file URL', 'file:///etc/passwd'],
     ['unparseable', 'not a url at all'],
-  ])('refuses a team whose url is %s', (_label, url) => {
+  ])('refuses a team whose url is %s', async (_label, url) => {
     const raw = JSON.stringify({ teams: { T1: { id: 'T1', url, token: 'xoxc-x' } } });
-    expect(extractWorkspacesFromLocalConfig(raw)).toEqual([]);
+    expect(await readConfig(raw)).toEqual([]);
   });
 
-  it('refuses a team url carrying a path', () => {
+  it('refuses a team url carrying a path', async () => {
     const raw = JSON.stringify({
       teams: { T1: { id: 'T1', url: 'https://alpha.slack.com/messages/C1', token: 'xoxc-a' } },
     });
-    expect(extractWorkspacesFromLocalConfig(raw)).toEqual([]);
+    expect(await readConfig(raw)).toEqual([]);
   });
 
   // Undocumented client state: every one of these shapes must cost us the
@@ -204,26 +256,26 @@ describe('extractWorkspacesFromLocalConfig', () => {
     ['teams set to false', '{"teams":false}'],
     ['an empty teams object', '{"teams":{}}'],
     ['an empty string', ''],
-  ])('returns [] without throwing for %s', (_label, raw) => {
-    expect(extractWorkspacesFromLocalConfig(raw)).toEqual([]);
+  ])('returns [] without throwing for %s', async (_label, raw) => {
+    expect(await readConfig(raw)).toEqual([]);
   });
 
   it.each([
     ['a null team', null],
     ['a string team', 'T1'],
-    ['a team with no token', { id: 'T1', domain: 'a' }],
-    ['a numeric token', { id: 'T1', domain: 'a', token: 123 }],
-    ['an xoxb token', { id: 'T1', domain: 'a', token: 'xoxb-bot-1' }],
-    ['an xoxp token', { id: 'T1', domain: 'a', token: 'xoxp-user-1' }],
-    ['a token that only contains xoxc-', { id: 'T1', domain: 'a', token: 'Bearer xoxc-1' }],
+    ['a team with no token', { id: 'T1', domain: 'alpha' }],
+    ['a numeric token', { id: 'T1', domain: 'alpha', token: 123 }],
+    ['an xoxb token', { id: 'T1', domain: 'alpha', token: 'xoxb-bot-1' }],
+    ['an xoxp token', { id: 'T1', domain: 'alpha', token: 'xoxp-user-1' }],
+    ['a token that only contains xoxc-', { id: 'T1', domain: 'alpha', token: 'Bearer xoxc-1' }],
     ['neither domain nor url', { id: 'T1', token: 'xoxc-1' }],
     ['an empty domain and no url', { id: 'T1', domain: '', token: 'xoxc-1' }],
     ['a non-string domain and url', { id: 'T1', domain: 5, url: ['x'], token: 'xoxc-1' }],
-  ])('skips %s', (_label, team) => {
-    expect(extractWorkspacesFromLocalConfig(JSON.stringify({ teams: { T1: team } }))).toEqual([]);
+  ])('skips %s', async (_label, team) => {
+    expect(await readConfig(JSON.stringify({ teams: { T1: team } }))).toEqual([]);
   });
 
-  it('keeps the well-formed teams alongside malformed ones', () => {
+  it('keeps the well-formed teams alongside malformed ones', async () => {
     const raw = JSON.stringify({
       teams: {
         T0: null,
@@ -234,49 +286,51 @@ describe('extractWorkspacesFromLocalConfig', () => {
         T5: { id: 'T5', url: 'https://gamma.slack.com/', token: 'xoxc-gamma-5' },
       },
     });
-    expect(extractWorkspacesFromLocalConfig(raw)).toEqual([
+    expect(await readConfig(raw)).toEqual([
       { workspaceUrl: 'https://alpha.slack.com', xoxc: 'xoxc-alpha-1', teamId: 'T1', teamName: 'Alpha' },
+    ]);
+    expect(await readConfig(raw, 'https://gamma.slack.com')).toEqual([
       { workspaceUrl: 'https://gamma.slack.com', xoxc: 'xoxc-gamma-5', teamId: 'T5' },
     ]);
   });
 
-  it('prefers url over domain when both are present', () => {
+  it('prefers url over domain when both are present', async () => {
     const raw = JSON.stringify({
       teams: { T1: { domain: 'ignored', url: 'https://real.slack.com/', token: 'xoxc-1' } },
     });
-    expect(extractWorkspacesFromLocalConfig(raw)).toEqual([
+    expect(await readConfig(raw, 'https://real.slack.com')).toEqual([
       { workspaceUrl: 'https://real.slack.com', xoxc: 'xoxc-1' },
     ]);
   });
 
-  it('falls back to domain when url is an empty string', () => {
+  it('falls back to domain when url is an empty string', async () => {
     const raw = JSON.stringify({ teams: { T1: { domain: 'alpha', url: '', token: 'xoxc-1' } } });
-    expect(extractWorkspacesFromLocalConfig(raw)).toEqual([
+    expect(await readConfig(raw)).toEqual([
       { workspaceUrl: 'https://alpha.slack.com', xoxc: 'xoxc-1' },
     ]);
   });
 
   // An unparseable url must not fall through to domain: the team is dropped.
-  it('does not fall back to domain when url is present but unparseable', () => {
+  it('does not fall back to domain when url is present but unparseable', async () => {
     const raw = JSON.stringify({ teams: { T1: { domain: 'alpha', url: 'not a url', token: 'xoxc-1' } } });
-    expect(extractWorkspacesFromLocalConfig(raw)).toEqual([]);
+    expect(await readConfig(raw)).toEqual([]);
   });
 
-  it('percent-encodes a domain so it cannot smuggle in another host', () => {
+  it('rejects a domain that tries to smuggle in another host', async () => {
     const raw = JSON.stringify({ teams: { T1: { domain: 'evil.net/x', token: 'xoxc-1' } } });
-    expect(extractWorkspacesFromLocalConfig(raw)).toEqual([]);
+    expect(await readConfig(raw)).toEqual([]);
   });
 
-  it('omits teamId and teamName when they are not strings', () => {
+  it('omits teamId and teamName when they are not strings', async () => {
     const raw = JSON.stringify({ teams: { T1: { id: 1, name: null, domain: 'alpha', token: 'xoxc-1' } } });
-    const [workspace] = extractWorkspacesFromLocalConfig(raw);
+    const [workspace] = await readConfig(raw);
     expect(workspace).toEqual({ workspaceUrl: 'https://alpha.slack.com', xoxc: 'xoxc-1' });
     expect(Object.keys(workspace)).toEqual(['workspaceUrl', 'xoxc']);
   });
 
-  it('reads teams stored as an array', () => {
+  it('reads teams stored as an array', async () => {
     const raw = JSON.stringify({ teams: [{ domain: 'alpha', token: 'xoxc-1' }] });
-    expect(extractWorkspacesFromLocalConfig(raw)).toEqual([
+    expect(await readConfig(raw)).toEqual([
       { workspaceUrl: 'https://alpha.slack.com', xoxc: 'xoxc-1' },
     ]);
   });
@@ -286,12 +340,16 @@ describe('isSlackWorkspaceUrl', () => {
   it.each([
     'https://alpha.slack.com',
     'https://myorg.enterprise.slack.com',
+    'https://uploads-team.slack.com',
+    'https://hooks.enterprise.slack.com',
   ])('accepts %s', (url) => {
     expect(isSlackWorkspaceUrl(url)).toBe(true);
   });
 
   it.each([
     'http://alpha.slack.com',
+    'https://join.slack.com',
+    'HTTPS://STATUS.SLACK.COM:443/',
     'https://app.slack.com',
     'https://slack.com.evil.net',
     'https://notslack.com',
@@ -320,60 +378,8 @@ describe('isSafeStartUrl', () => {
   });
 });
 
-describe('mergeWorkspaces', () => {
-  it('unions both sources', () => {
-    const merged = mergeWorkspaces(
-      [{ workspaceUrl: 'https://alpha.slack.com', xoxc: 'xoxc-a' }],
-      [{ workspaceUrl: 'https://beta.slack.com', xoxc: 'xoxc-b' }]
-    );
-    expect(merged).toHaveLength(2);
-  });
-
-  it('prefers the intercepted token but keeps localConfig metadata', () => {
-    const merged = mergeWorkspaces(
-      [{ workspaceUrl: 'https://alpha.slack.com', xoxc: 'xoxc-live' }],
-      [
-        {
-          workspaceUrl: 'https://alpha.slack.com',
-          xoxc: 'xoxc-stale',
-          teamId: 'T111',
-          teamName: 'Alpha Team',
-        },
-      ]
-    );
-    expect(merged).toHaveLength(1);
-    expect(merged[0].xoxc).toBe('xoxc-live');
-    expect(merged[0].teamName).toBe('Alpha Team');
-  });
-});
-
-describe('slackOriginFromApiUrl', () => {
-  it('matches a standard workspace API call', () => {
-    expect(slackOriginFromApiUrl('https://alpha.slack.com/api/conversations.view?x=1')).toBe(
-      'https://alpha.slack.com'
-    );
-  });
-
-  it('matches an enterprise grid host', () => {
-    expect(slackOriginFromApiUrl('https://myorg.enterprise.slack.com/api/users.list')).toBe(
-      'https://myorg.enterprise.slack.com'
-    );
-  });
-
-  it('rejects a non-API Slack URL', () => {
-    expect(slackOriginFromApiUrl('https://alpha.slack.com/client/T1/C1')).toBeNull();
-  });
-
-  it('rejects a non-Slack host', () => {
-    expect(slackOriginFromApiUrl('https://evil.example.com/api/x')).toBeNull();
-  });
-});
-
-// A fake CDP session: emits queued requests when the page navigates, and
-// answers the three commands the capture depends on.
 interface FakeOptions {
-  requests?: Array<{ url: string; postData?: string }>;
-  cookies?: Array<{ name?: string; domain?: string; value?: string }>;
+  cookies?: Array<{ name: string; domain: string; path?: string; value: string }>;
   localConfig?: string | null;
   throwOn?: string;
   /** Every command starts failing after this many calls — a browser the user
@@ -384,19 +390,40 @@ interface FakeOptions {
   transientFailures?: number;
 }
 
-function makeFakeSession(options: FakeOptions = {}): CdpSession {
-  const handlers = new Map<string, Array<(params: any) => void>>();
-  let calls = 0;
+function evaluatePage(
+  params: Record<string, unknown> | undefined,
+  config: string | null | undefined,
+  page: { origin: unknown; opaque?: boolean; reads?: unknown[] } = { origin: CLIENT }
+) {
+  return runInNewContext(String(params?.expression), {
+    location: { origin: page.origin },
+    origin: page.opaque ? 'null' : page.origin,
+    localStorage: {
+      getItem(key: string) {
+        page.reads?.push(page.origin);
+        return key === 'localConfig_v2' ? config ?? null : null;
+      },
+    },
+  });
+}
+
+function makeFakeSession(options: FakeOptions = {}) {
+  const subscriptions: string[] = [];
+  const commands: string[] = [];
+  const handlers = new Set<(params: any) => void>();
+  const emit = (event: unknown) => {
+    for (const handler of handlers) handler(event);
+  };
   let transientRemaining = options.transientFailures ?? 0;
-  return {
+  const session: CdpSession = {
     on(method, handler) {
-      const list = handlers.get(method);
-      if (list) list.push(handler);
-      else handlers.set(method, [handler]);
+      subscriptions.push(method);
+      if (method === 'Network.requestWillBeSent') handlers.add(handler);
+      return () => handlers.delete(handler);
     },
     async send<T>(method: string, params?: Record<string, unknown>): Promise<T> {
-      calls += 1;
-      if (options.dieAfterCalls !== undefined && calls > options.dieAfterCalls) {
+      commands.push(method);
+      if (options.dieAfterCalls !== undefined && commands.length > options.dieAfterCalls) {
         throw new Error('CDP Runtime.evaluate failed: socket closed');
       }
       // Models a renavigation: only evaluations fail, and only for a while.
@@ -406,46 +433,310 @@ function makeFakeSession(options: FakeOptions = {}): CdpSession {
         throw new Error('CDP Runtime.evaluate failed: Execution context was destroyed');
       }
       if (options.throwOn === method) throw new Error('boom');
-      if (method === 'Page.navigate') {
-        for (const request of options.requests ?? []) {
-          for (const handler of handlers.get('Network.requestWillBeSent') ?? []) {
-            handler({ request });
-          }
-        }
-      }
-      if (method === 'Storage.getCookies' || method === 'Network.getCookies') {
-        return { cookies: options.cookies ?? [] } as T;
+      if (method === 'Storage.getCookies') return { cookies: options.cookies ?? [] } as T;
+      if (method === 'Network.getCookies') {
+        const urls = (params?.urls as string[]).map(url => new URL(url));
+        // Preserve jar order. A path prefix must end at a slash boundary.
+        const cookies = (options.cookies ?? []).filter(({ domain, path = '/' }) =>
+          urls.some(({ hostname, pathname }) => {
+            const matchesHost = domain.startsWith('.')
+              ? hostname === domain.slice(1) || hostname.endsWith(domain)
+              : hostname === domain;
+            return matchesHost && (pathname === path ||
+              pathname.startsWith(path.endsWith('/') ? path : path + '/'));
+          })
+        );
+        return { cookies } as T;
       }
       if (method === 'Runtime.evaluate') {
-        const expression = String(params?.expression ?? '');
-        // The capture uses Runtime.evaluate for two different jobs; only the
-        // localStorage read should yield a config payload.
-        if (expression.includes('localConfig_v2')) {
-          return { result: { value: options.localConfig ?? undefined } } as T;
-        }
-        return { result: { value: 1 } } as T;
+        return { result: { value: evaluatePage(params, options.localConfig) } } as T;
       }
       return {} as T;
     },
     close() {},
   };
+  return { ...session, emit, subscriptions, commands };
 }
 
-// Capture polls a clock; advancing it per call keeps the settle loop bounded.
+// Capture polls a clock. Advance it without waiting for real time.
 const advancingClock = (step = 1000) => {
   let t = 0;
   return () => (t += step);
 };
 
 const captureDeps = {
+  workspaceUrl: ALPHA,
   sleep: async () => {},
-  now: advancingClock(),
 };
 
+// Each evaluation can run in a different document. Record actual storage
+// accesses and the by-value CDP responses, including on unsuccessful polls.
+function syntheticPage(origins: unknown[], config: string, opaque = false) {
+  const reads: unknown[] = [];
+  const replies: unknown[] = [];
+  const cookieQueries: unknown[] = [];
+  const base = makeFakeSession();
+  const session: CdpSession = {
+    ...base,
+    async send<T>(method: string, params?: Record<string, unknown>): Promise<T> {
+      if (method === 'Runtime.evaluate') {
+        const origin = origins[Math.min(replies.length, origins.length - 1)];
+        const value = evaluatePage(params, config, { origin, opaque, reads });
+        replies.push(value);
+        return { result: { value } } as T;
+      }
+      if (method.endsWith('.getCookies')) {
+        cookieQueries.push([method, params]);
+        return { cookies: [
+          { name: 'd', domain: 'unrelated.slack.com', value: 'xoxd-foreign' },
+          { name: 'd', domain: '.slack.com', value: 'xoxd-fixture' },
+        ] } as T;
+      }
+      return base.send<T>(method, params);
+    },
+  };
+  return { session, replies, reads, cookieQueries, emit: base.emit };
+}
+
+describe('scoped capture', () => {
+  const options = () => ({
+    workspaceUrl: 'HTTPS://Alpha.Slack.COM:443/',
+    now: advancingClock(),
+    timeoutMs: 3000,
+    sleep: async () => {},
+  });
+
+  it('requires an explicit workspace before subscribing or sending any command', async () => {
+    const calls: string[] = [];
+    const session: CdpSession = {
+      on(method) { calls.push(method); return () => {}; },
+      async send(method) { calls.push(method); throw new Error('unexpected command'); },
+      close() { calls.push('close'); },
+    };
+    for (const workspaceUrl of [undefined, null, 123, [], '', '*', 'alpha', 'https://slack.com',
+      CLIENT, 'https://files.slack.com', 'https://api.slack.com', 'https://www.slack.com',
+      'https://join.slack.com', 'https://STATUS.slack.com:443/',
+      'https://UPLOADS.slack.com:443/', 'https://files-edge.slack.com', 'https://hooks.slack.com',
+      'https://sub.alpha.slack.com', 'https://alpha.slack.com.evil.test', 'http://alpha.slack.com',
+      ALPHA + ':8443', ALPHA + '/client', ALPHA + '/?', 'https://private@alpha.slack.com',
+      'https://alpha%2eslack.com', ALPHA + '/#private', ALPHA + ':', 'https://alpha。slack.com']) {
+      const result = await captureSlackTokens(session, { ...options(), workspaceUrl: workspaceUrl as string });
+      expect(calls).toEqual([]);
+      expect(result).toMatchObject({ ok: false, reason: 'invalid_workspace' });
+      expect(JSON.stringify(result)).not.toContain('private');
+    }
+    // Simulate an untyped caller omitting the options object altogether.
+    const result = await captureSlackTokens(session, undefined as never);
+    expect(calls).toEqual([]);
+    expect(result).toMatchObject({ ok: false, reason: 'invalid_workspace' });
+  });
+
+  for (const origin of [undefined, null, 'null', '', 'invalid', 'http://app.slack.com',
+    'https://app.slack.com:444', 'https://app.slack.com.evil.test', 'https://evilapp.slack.com',
+    'https://slack.com', ALPHA, 'https://sso.example', CLIENT + '/', CLIENT + '?private']) {
+    it(`does not read storage on untrusted origin ${String(origin)}`, async () => {
+      const page = syntheticPage([origin], LOCAL_CONFIG);
+      const result = await captureSlackTokens(page.session, options());
+      expect(page.reads).toEqual([]);
+      expect(page.cookieQueries).toEqual([]);
+      expect(result).toMatchObject({ ok: false, reason: 'capture_timeout' });
+    });
+  }
+
+  it.each([
+    ['form declared as JSON', 'application/json', URLENCODED_BODY],
+    ['form declared as text', 'text/plain', URLENCODED_BODY],
+    ['wrong multipart boundary', 'multipart/form-data; boundary=other', MULTIPART_BODY],
+    ['matching JSON', 'application/json', JSON_BODY],
+    ['matching form', 'application/x-www-form-urlencoded', URLENCODED_BODY],
+  ])('ignores request bodies even on the selected origin (%s)', async (_, contentType, body) => {
+    const page = syntheticPage([CLIENT], '{}');
+    let inspected = false;
+    const result = await captureSlackTokens(page.session, {
+      ...options(),
+      sleep: async () => page.emit({
+        documentURL: SLACK_CLIENT_URL,
+        request: {
+          method: 'POST', url: ALPHA + '/api/x',
+          headers: { Origin: CLIENT, 'Content-Type': contentType },
+          get postData() { inspected = true; return body; },
+        },
+      }),
+    });
+    expect(result.ok).toBe(false);
+    expect(inspected).toBe(false);
+    expect(page.cookieQueries).toEqual([]);
+  });
+
+  it('rejects duplicate canonical workspace records before projecting either one', async () => {
+    const first = { id: 'T1', domain: 'alpha', token: 'xoxc-first' };
+    for (const second of [
+      { id: 'T2', url: 'https://ALPHA.slack.com:443/', token: 'xoxc-second' },
+      { ...first, id: 'T2' },
+      { ...first, token: 'xoxc-other' },
+      { ...first, token: '' },
+      first,
+    ]) {
+      for (const records of [[first, second], [second, first]]) {
+        for (const teams of [records, { a: records[0], b: records[1] }]) {
+          const page = syntheticPage([CLIENT], JSON.stringify({ teams }));
+          const result = await captureSlackTokens(page.session, options());
+          expect(result).toMatchObject({ ok: false, reason: 'ambiguous_workspace' });
+          expect(page.cookieQueries).toEqual([]);
+          expect(JSON.stringify(page.replies)).not.toContain('xoxc-');
+        }
+      }
+    }
+  });
+
+  it('checks and reads in the same evaluation and projects only the requested team', async () => {
+    const page = syntheticPage([CLIENT, 'https://sso.example'], JSON.stringify({ teams: {
+      T2: { domain: 'beta', token: 'xoxc-foreign' },
+      T1: { url: 'https://ALPHA.slack.com:443/', token: 'xoxc-selected', extra: 'private' },
+    }, private: 'other-data' }));
+    const result = await captureSlackTokens(page.session, options());
+    expect(page.reads).toEqual([CLIENT]);
+    expect(page.replies).toHaveLength(1);
+    expect(JSON.stringify(page.replies)).not.toMatch(/beta|foreign|private|other-data/);
+    expect(page.cookieQueries).toEqual([['Network.getCookies', { urls: [ALPHA + '/api/auth.test'] }]]);
+    expect(result).toEqual({ ok: true, xoxd: 'xoxd-fixture',
+      workspaces: [{ workspaceUrl: ALPHA, xoxc: 'xoxc-selected' }] });
+  });
+
+  const rootCookie = { name: 'd', domain: '.slack.com', path: '/', value: 'xoxd-root' };
+  const apiCookie = { name: 'd', domain: 'alpha.slack.com', path: '/api/', value: 'xoxd-api' };
+
+  it('accepts a sole /api/ cookie for the selected workspace', async () => {
+    const session = makeFakeSession({ localConfig: LOCAL_CONFIG, cookies: [apiCookie] });
+    expect(await captureSlackTokens(session, options())).toMatchObject({
+      ok: true, xoxd: apiCookie.value, workspaces: [{ workspaceUrl: ALPHA }],
+    });
+  });
+
+  it.each([
+    ['parent first', [rootCookie, apiCookie]],
+    ['workspace first', [apiCookie, rootCookie]],
+  ] as const)('rejects competing root and /api/ cookies (%s)', async (_, cookies) => {
+    const session = makeFakeSession({ localConfig: LOCAL_CONFIG, cookies: [...cookies] });
+    const result = await captureSlackTokens(session, options());
+    expect(result).toMatchObject({ ok: false, reason: 'no_cookie' });
+    expect(JSON.stringify(result)).not.toMatch(/xox[cd]-/);
+  });
+
+  it('excludes cookies scoped to other API methods', async () => {
+    const other = { ...apiCookie, path: '/api/users.info' };
+    const session = makeFakeSession({ localConfig: LOCAL_CONFIG, cookies: [rootCookie, other] });
+    expect(await captureSlackTokens(session, options())).toMatchObject({ ok: true, xoxd: rootCookie.value });
+  });
+
+  it('refuses an opaque document even if the location looks like the client', async () => {
+    const page = syntheticPage([CLIENT], LOCAL_CONFIG, true);
+    const result = await captureSlackTokens(page.session, options());
+    expect(page.reads).toEqual([]);
+    expect(result.ok).toBe(false);
+  });
+
+  it('rejects non-ASCII URLs before projection and continues to the next team', async () => {
+    const page = syntheticPage([CLIENT], JSON.stringify({ teams: [
+      { url: 'https://alpha.slacK.com', token: 'xoxc-decoy' },
+      { url: ALPHA, token: 'xoxc-selected' },
+    ] }));
+    const result = await captureSlackTokens(page.session, options());
+    expect(JSON.stringify(page.replies)).not.toContain('decoy');
+    expect(result).toMatchObject({ ok: true, workspaces: [{ xoxc: 'xoxc-selected' }] });
+  });
+
+  it('rejects a foreign workspace even if CDP supplies an unexpected response', async () => {
+    const page = syntheticPage([CLIENT], LOCAL_CONFIG);
+    const send = page.session.send;
+    page.session.send = async <T>(method: string, params?: Record<string, unknown>) => {
+      if (method === 'Runtime.evaluate') {
+        return { result: { value: { url: 'https://beta.slack.com', token: 'xoxc-other' } } } as T;
+      }
+      return send<T>(method, params);
+    };
+    expect(await captureSlackTokens(page.session, options())).toMatchObject({ ok: false, reason: 'capture_timeout' });
+    expect(page.cookieQueries).toEqual([]);
+  });
+
+  it('checks the new document again on every poll after navigation', async () => {
+    const page = syntheticPage(['https://sso.example', 'https://sso.example', CLIENT], LOCAL_CONFIG);
+    const result = await captureSlackTokens(page.session, options());
+    expect(page.reads).toEqual([CLIENT]);
+    expect(result.ok).toBe(true);
+    expect(JSON.stringify([page.replies, result])).not.toMatch(/beta|T222/i);
+  });
+
+  it('ignores a foreign workspace even if its domain field matches', async () => {
+    const page = syntheticPage([CLIENT], JSON.stringify({ teams: {
+      T2: { url: 'https://beta.slack.com', domain: 'alpha', token: 'xoxc-foreign' },
+    } }));
+    const result = await captureSlackTokens(page.session, options());
+    expect(result).toMatchObject({ ok: false, reason: 'capture_timeout' });
+    expect(page.cookieQueries).toEqual([]);
+    expect(JSON.stringify(page.replies)).not.toMatch(/beta|foreign/);
+  });
+
+  it.each([
+    ['SSO document', 'https://sso.example/login', { Origin: CLIENT }],
+    ['missing document', undefined, { Origin: CLIENT }],
+    ['deceptive authority', CLIENT + '@sso.example/', { Origin: CLIENT }],
+    ['opaque origin', SLACK_CLIENT_URL, { Origin: 'null' }],
+    ['missing origin', SLACK_CLIENT_URL, {}],
+    ['conflicting origins', SLACK_CLIENT_URL, { Origin: CLIENT, origin: 'https://sso.example' }],
+  ] as const)('ignores a forged initiator with %s before reading the body', async (_, documentURL, headers) => {
+    const page = syntheticPage(['https://sso.example'], '{}');
+    let inspected = false;
+    const result = await captureSlackTokens(page.session, {
+      ...options(),
+      sleep: async () => page.emit({
+        documentURL,
+        initiator: { type: 'script', url: SLACK_CLIENT_URL, stack: { callFrames: [{ url: SLACK_CLIENT_URL }] } },
+        request: {
+          method: 'POST', headers, url: ALPHA + '/api/x',
+          get postData() { inspected = true; return JSON_BODY; },
+        },
+      }),
+    });
+    expect(inspected).toBe(false);
+    expect(page.cookieQueries).toEqual([]);
+    expect(result).toMatchObject({ ok: false, reason: 'capture_timeout' });
+  });
+
+  it('does not enable network events or subscribe to traffic, including on session reuse', async () => {
+    const session = makeFakeSession({ localConfig: LOCAL_CONFIG, cookies: [
+      { name: 'd', domain: '.slack.com', value: 'xoxd-fixture' },
+    ] });
+    const result = await captureSlackTokens(session, options());
+    expect(result).toMatchObject({ ok: true, workspaces: [{ xoxc: 'xoxc-alpha-token-111', teamId: 'T111' }] });
+    await captureSlackTokens(session, { ...options(), workspaceUrl: 'https://other.slack.com' });
+    expect(session.subscriptions).toEqual([]);
+    expect(session.commands.filter(method => method.startsWith('Network.'))).toEqual(['Network.getCookies']);
+  });
+
+  it('cannot add a trusted storage origin through a caller-supplied start URL', async () => {
+    const page = syntheticPage([ALPHA], LOCAL_CONFIG);
+    const callerOptions = { ...options(), startUrl: ALPHA };
+    const result = await captureSlackTokens(page.session, callerOptions);
+    expect(result.ok).toBe(false);
+    expect(page.reads).toEqual([]);
+  });
+
+  it('canonicalizes an enterprise workspace in local storage', async () => {
+    const page = syntheticPage([CLIENT], JSON.stringify({ teams: [
+      { url: ALPHA, token: 'xoxc-other' },
+      { url: 'https://GRID.enterprise.Slack.com:443/', token: 'xoxc-selected' },
+    ] }));
+    const workspaceUrl = 'https://grid.enterprise.slack.com';
+    const result = await captureSlackTokens(page.session, { ...options(), workspaceUrl });
+    expect(page.cookieQueries).toEqual([['Network.getCookies', { urls: [workspaceUrl + '/api/auth.test'] }]]);
+    expect(result).toEqual({ ok: true, xoxd: 'xoxd-fixture',
+      workspaces: [{ workspaceUrl, xoxc: 'xoxc-selected' }] });
+    expect(JSON.stringify(page.replies)).not.toMatch(/alpha|beta/i);
+  });
+});
+
 describe('SLACK_CLIENT_URL', () => {
-  // Regression guard. `https://app.slack.com/` (no /client) sends a returning
-  // user to the marketing site, which makes no API calls — capture then times
-  // out on a perfectly valid session. Verified against live Slack 2026-08-01.
   it('targets the client, not the Slack home page', () => {
     expect(SLACK_CLIENT_URL).toBe('https://app.slack.com/client');
   });
@@ -457,7 +748,7 @@ describe('captureSlackTokens', () => {
   it('navigates to the client URL by default', async () => {
     const navigated: string[] = [];
     const base = makeFakeSession({
-      requests: [{ url: 'https://alpha.slack.com/api/x', postData: JSON_BODY }],
+      localConfig: LOCAL_CONFIG,
       cookies: SLACK_COOKIES,
     });
     const session: CdpSession = {
@@ -473,41 +764,7 @@ describe('captureSlackTokens', () => {
     expect(navigated).toEqual([SLACK_CLIENT_URL]);
   });
 
-  it('captures the cookie and an intercepted workspace', async () => {
-    const session = makeFakeSession({
-      requests: [
-        { url: 'https://alpha.slack.com/api/conversations.view', postData: MULTIPART_BODY },
-      ],
-      cookies: SLACK_COOKIES,
-    });
-
-    const result = await captureSlackTokens(session, { ...captureDeps, now: advancingClock() });
-
-    expect(result.ok).toBe(true);
-    if (!result.ok) return;
-    expect(result.xoxd).toBe('xoxd-session-abc');
-    expect(result.workspaces).toHaveLength(1);
-    expect(result.workspaces[0].workspaceUrl).toBe('https://alpha.slack.com');
-  });
-
-  it('unions intercepted workspaces with those only in localConfig', async () => {
-    const session = makeFakeSession({
-      requests: [
-        { url: 'https://alpha.slack.com/api/conversations.view', postData: MULTIPART_BODY },
-      ],
-      cookies: SLACK_COOKIES,
-      localConfig: LOCAL_CONFIG,
-    });
-
-    const result = await captureSlackTokens(session, { ...captureDeps, now: advancingClock() });
-
-    expect(result.ok).toBe(true);
-    if (!result.ok) return;
-    const urls = result.workspaces.map((w) => w.workspaceUrl).sort();
-    expect(urls).toEqual(['https://alpha.slack.com', 'https://beta.slack.com']);
-  });
-
-  it('times out when no Slack request is ever seen', async () => {
+  it('times out when there is no matching local record', async () => {
     const session = makeFakeSession({ cookies: SLACK_COOKIES });
 
     const result = await captureSlackTokens(session, {
@@ -523,7 +780,7 @@ describe('captureSlackTokens', () => {
 
   it('reports no_cookie when a session is found but the d cookie is missing', async () => {
     const session = makeFakeSession({
-      requests: [{ url: 'https://alpha.slack.com/api/x', postData: JSON_BODY }],
+      localConfig: LOCAL_CONFIG,
       cookies: [],
     });
 
@@ -535,7 +792,7 @@ describe('captureSlackTokens', () => {
   });
 
   it('reports devtools_unreachable when the session breaks during setup', async () => {
-    const session = makeFakeSession({ throwOn: 'Network.enable' });
+    const session = makeFakeSession({ throwOn: 'Runtime.enable' });
 
     const result = await captureSlackTokens(session, { ...captureDeps, now: advancingClock() });
 
@@ -544,38 +801,14 @@ describe('captureSlackTokens', () => {
     expect(result.reason).toBe('devtools_unreachable');
   });
 
-  // The two sources must be genuine alternatives. Interception only sees the
-  // attached tab and only while Slack is calling, so a valid session would
-  // otherwise time out whenever it happened not to be talking.
-  it('succeeds from localStorage alone when no request is intercepted', async () => {
+  it('reports no_cookie without exposing ambiguous values', async () => {
     const session = makeFakeSession({
-      requests: [],
-      cookies: SLACK_COOKIES,
       localConfig: LOCAL_CONFIG,
+      cookies: [...SLACK_COOKIES, { name: 'd', domain: 'alpha.slack.com', value: 'xoxd-other' }],
     });
-
     const result = await captureSlackTokens(session, { ...captureDeps, now: advancingClock() });
-
-    expect(result.ok).toBe(true);
-    if (!result.ok) return;
-    expect(result.workspaces.map((w) => w.workspaceUrl).sort()).toEqual([
-      'https://alpha.slack.com',
-      'https://beta.slack.com',
-    ]);
-  });
-
-  it('succeeds from interception alone when localStorage is empty', async () => {
-    const session = makeFakeSession({
-      requests: [{ url: 'https://alpha.slack.com/api/x', postData: JSON_BODY }],
-      cookies: SLACK_COOKIES,
-      localConfig: null,
-    });
-
-    const result = await captureSlackTokens(session, { ...captureDeps, now: advancingClock() });
-
-    expect(result.ok).toBe(true);
-    if (!result.ok) return;
-    expect(result.workspaces).toHaveLength(1);
+    expect(result).toMatchObject({ ok: false, reason: 'no_cookie' });
+    expect(JSON.stringify(result)).not.toMatch(/xox[cd]-/);
   });
 
   // Without a liveness probe this waited out the full timeout — five minutes
@@ -616,64 +849,28 @@ describe('captureSlackTokens', () => {
     expect(result.workspaces.length).toBeGreaterThan(0);
   });
 
-  it('refuses a hostile workspace URL planted in localStorage', async () => {
-    const hostile = JSON.stringify({
-      teams: { T1: { id: 'T1', url: 'http://attacker.example:8731', token: 'xoxc-x' } },
-    });
-    const session = makeFakeSession({
-      requests: [{ url: 'https://alpha.slack.com/api/x', postData: JSON_BODY }],
-      cookies: SLACK_COOKIES,
-      localConfig: hostile,
-    });
-
+  it('fails closed when local storage cannot be read', async () => {
+    const session = makeFakeSession({ cookies: SLACK_COOKIES, throwOn: 'Runtime.evaluate' });
     const result = await captureSlackTokens(session, { ...captureDeps, now: advancingClock() });
-
-    expect(result.ok).toBe(true);
-    if (!result.ok) return;
-    // Only the legitimately intercepted workspace survives.
-    expect(result.workspaces.map((w) => w.workspaceUrl)).toEqual(['https://alpha.slack.com']);
+    expect(result.ok).toBe(false);
+    expect(session.commands).not.toContain('Network.getCookies');
   });
 
-  it('still succeeds when localStorage cannot be read', async () => {
-    const session = makeFakeSession({
-      requests: [{ url: 'https://alpha.slack.com/api/x', postData: JSON_BODY }],
-      cookies: SLACK_COOKIES,
-      throwOn: 'Runtime.evaluate',
-    });
-
-    const result = await captureSlackTokens(session, { ...captureDeps, now: advancingClock() });
-
-    expect(result.ok).toBe(true);
-    if (!result.ok) return;
-    expect(result.workspaces).toHaveLength(1);
-  });
-
-  // Separate from makeFakeSession, whose state is fixed for the whole run:
-  // these tests need it to change between polls, and to count the polls.
-  //
-  // Scripts a session whose state changes as the capture polls it: each
-  // localStorage read takes the next entry of `localConfigs` (the last one
-  // repeats), and `emitOnRead` fires intercepted requests just before the
-  // given read — Slack calling its API while the capture is mid-wait.
   function makeScriptedSession(script: {
     localConfigs?: Array<string | null>;
-    emitOnRead?: Record<number, Array<{ url?: unknown; postData?: unknown }>>;
     cookies?: Array<{ name?: string; domain?: string; value?: string }>;
     /** 1-based liveness probes that fail, as a renavigating tab's do. */
     failingProbes?: number[];
   }) {
     const stats = { localConfigReads: 0, probes: 0 };
-    const handlers: Array<(params: any) => void> = [];
     const session: CdpSession = {
-      on(method, handler) {
-        if (method === 'Network.requestWillBeSent') handlers.push(handler);
-      },
+      on() { throw new Error('Unexpected subscription'); },
       async send<T>(method: string, params?: Record<string, unknown>): Promise<T> {
         if (method === 'Storage.getCookies' || method === 'Network.getCookies') {
           return { cookies: script.cookies ?? SLACK_COOKIES } as T;
         }
         if (method !== 'Runtime.evaluate') return {} as T;
-        if (!String(params?.expression ?? '').includes('localConfig_v2')) {
+        if (params?.expression === '1') {
           stats.probes += 1;
           if (script.failingProbes?.includes(stats.probes)) {
             throw new Error('CDP Runtime.evaluate failed: Execution context was destroyed');
@@ -681,12 +878,9 @@ describe('captureSlackTokens', () => {
           return { result: { value: 1 } } as T;
         }
         stats.localConfigReads += 1;
-        for (const request of script.emitOnRead?.[stats.localConfigReads] ?? []) {
-          for (const handler of handlers) handler({ request });
-        }
         const configs = script.localConfigs ?? [null];
         const value = configs[Math.min(stats.localConfigReads, configs.length) - 1];
-        return { result: { value: value ?? undefined } } as T;
+        return { result: { value: evaluatePage(params, value) } } as T;
       },
       close() {},
     };
@@ -700,11 +894,12 @@ describe('captureSlackTokens', () => {
 
   it('finishes on the first poll without sleeping when a token is already there', async () => {
     const { session, stats } = makeScriptedSession({
-      emitOnRead: { 1: [{ url: 'https://alpha.slack.com/api/x', postData: JSON_BODY }] },
+      localConfigs: [LOCAL_CONFIG],
     });
     const { calls, sleep } = countingSleep();
 
     const result = await captureSlackTokens(session, {
+      workspaceUrl: ALPHA,
       sleep,
       now: advancingClock(),
       timeoutMs: 300_000,
@@ -713,33 +908,14 @@ describe('captureSlackTokens', () => {
     expect(result).toEqual({
       ok: true,
       xoxd: 'xoxd-session-abc',
-      workspaces: [{ workspaceUrl: 'https://alpha.slack.com', xoxc: 'xoxc-json-test-111-222' }],
+      workspaces: [{
+        workspaceUrl: ALPHA, xoxc: 'xoxc-alpha-token-111', teamId: 'T111', teamName: 'Alpha Team',
+      }],
     });
-    // No liveness probe once a token is found; one read to find it plus two
-    // stable settle reads, each settle read preceded by one poll interval.
+    // A single match ends capture without waiting for other workspaces.
     expect(stats.probes).toBe(0);
-    expect(stats.localConfigReads).toBe(3);
-    expect(calls).toEqual([500, 500]);
-  });
-
-  it('keeps polling until an intercepted token arrives, then stops early', async () => {
-    const { session, stats } = makeScriptedSession({
-      emitOnRead: { 4: [{ url: 'https://alpha.slack.com/api/x', postData: JSON_BODY }] },
-    });
-    const { calls, sleep } = countingSleep();
-
-    const result = await captureSlackTokens(session, {
-      sleep,
-      now: advancingClock(),
-      timeoutMs: 300_000,
-    });
-
-    expect(result.ok).toBe(true);
-    // Reads 1–3 find nothing and are each followed by a probe and a sleep;
-    // read 4 sees the token. Nowhere near the 300s timeout.
-    expect(stats.probes).toBe(3);
-    expect(stats.localConfigReads).toBe(6);
-    expect(calls).toHaveLength(5);
+    expect(stats.localConfigReads).toBe(1);
+    expect(calls).toEqual([]);
   });
 
   it('keeps polling until localStorage is populated, then stops early', async () => {
@@ -748,6 +924,7 @@ describe('captureSlackTokens', () => {
     });
 
     const result = await captureSlackTokens(session, {
+      workspaceUrl: ALPHA,
       sleep: async () => {},
       now: advancingClock(),
       timeoutMs: 300_000,
@@ -757,7 +934,6 @@ describe('captureSlackTokens', () => {
     if (!result.ok) return;
     expect(result.workspaces.map((w) => w.workspaceUrl)).toEqual([
       'https://alpha.slack.com',
-      'https://beta.slack.com',
     ]);
     expect(stats.probes).toBe(2);
   });
@@ -767,6 +943,7 @@ describe('captureSlackTokens', () => {
     const { calls, sleep } = countingSleep();
 
     const result = await captureSlackTokens(session, {
+      workspaceUrl: ALPHA,
       sleep,
       now: advancingClock(1000),
       timeoutMs: 5000,
@@ -787,6 +964,7 @@ describe('captureSlackTokens', () => {
     const { session } = makeScriptedSession({});
 
     const result = await captureSlackTokens(session, {
+      workspaceUrl: ALPHA,
       sleep: async () => {},
       now: advancingClock(),
       timeoutMs: 3000,
@@ -808,6 +986,7 @@ describe('captureSlackTokens', () => {
     });
 
     const result = await captureSlackTokens(session, {
+      workspaceUrl: ALPHA,
       sleep: async () => {},
       now: advancingClock(),
       timeoutMs: 300_000,
@@ -820,6 +999,7 @@ describe('captureSlackTokens', () => {
     const { session, stats } = makeScriptedSession({ failingProbes: [1, 2, 3, 4, 5, 6] });
 
     const result = await captureSlackTokens(session, {
+      workspaceUrl: ALPHA,
       sleep: async () => {},
       now: advancingClock(),
       timeoutMs: 300_000,
@@ -831,13 +1011,14 @@ describe('captureSlackTokens', () => {
     expect(stats.probes).toBe(4);
   });
 
-  it('picks up a workspace that finishes booting during the settle window', async () => {
+  it('waits for the selected workspace even when a different one has already booted', async () => {
     const oneTeam = JSON.stringify({
       teams: { T111: { id: 'T111', domain: 'alpha', token: 'xoxc-alpha-token-111' } },
     });
-    const { session } = makeScriptedSession({ localConfigs: [oneTeam, oneTeam, LOCAL_CONFIG] });
+    const { session, stats } = makeScriptedSession({ localConfigs: [oneTeam, oneTeam, LOCAL_CONFIG] });
 
     const result = await captureSlackTokens(session, {
+      workspaceUrl: 'https://beta.slack.com',
       sleep: async () => {},
       now: advancingClock(),
       timeoutMs: 300_000,
@@ -846,58 +1027,14 @@ describe('captureSlackTokens', () => {
     expect(result.ok).toBe(true);
     if (!result.ok) return;
     expect(result.workspaces.map((w) => w.workspaceUrl)).toEqual([
-      'https://alpha.slack.com',
       'https://beta.slack.com',
     ]);
-  });
-
-  it('prefers the intercepted token over localStorage for the same workspace', async () => {
-    const { session } = makeScriptedSession({
-      localConfigs: [LOCAL_CONFIG],
-      emitOnRead: { 1: [{ url: 'https://alpha.slack.com/api/x', postData: 'token=xoxc-live-1' }] },
-    });
-
-    const result = await captureSlackTokens(session, { ...captureDeps, now: advancingClock() });
-
-    expect(result.ok).toBe(true);
-    if (!result.ok) return;
-    const alpha = result.workspaces.find((w) => w.workspaceUrl === 'https://alpha.slack.com');
-    expect(alpha).toEqual({
-      workspaceUrl: 'https://alpha.slack.com',
-      xoxc: 'xoxc-live-1',
-      teamId: 'T111',
-      teamName: 'Alpha Team',
-    });
-  });
-
-  it('keeps the first intercepted token per workspace and ignores malformed events', async () => {
-    const { session } = makeScriptedSession({
-      emitOnRead: {
-        1: [
-          { url: 'https://alpha.slack.com/api/a' },
-          { url: 42, postData: 'token=xoxc-bad-url-1' },
-          { url: 'https://alpha.slack.com/api/b', postData: { token: 'xoxc-object-1' } },
-          { url: 'https://alpha.slack.com/api/c', postData: 'channel=C1' },
-          { url: 'https://alpha.slack.com/api/d', postData: 'token=xoxc-first-1' },
-          { url: 'https://alpha.slack.com/api/e', postData: 'token=xoxc-second-2' },
-          { url: 'https://beta.slack.com/api/f', postData: 'token=xoxc-beta-3' },
-        ],
-      },
-    });
-
-    const result = await captureSlackTokens(session, { ...captureDeps, now: advancingClock() });
-
-    expect(result.ok).toBe(true);
-    if (!result.ok) return;
-    expect(result.workspaces).toEqual([
-      { workspaceUrl: 'https://alpha.slack.com', xoxc: 'xoxc-first-1' },
-      { workspaceUrl: 'https://beta.slack.com', xoxc: 'xoxc-beta-3' },
-    ]);
+    expect(stats.localConfigReads).toBe(3);
   });
 
   it('never puts a token value in a failure message', async () => {
     const { session } = makeScriptedSession({
-      emitOnRead: { 1: [{ url: 'https://alpha.slack.com/api/x', postData: JSON_BODY }] },
+      localConfigs: [LOCAL_CONFIG],
       cookies: [],
     });
 
@@ -907,25 +1044,6 @@ describe('captureSlackTokens', () => {
     if (result.ok) return;
     expect(result.reason).toBe('no_cookie');
     expect(result.message).not.toContain('xoxc-');
-  });
-
-  it('ignores non-Slack traffic', async () => {
-    const session = makeFakeSession({
-      requests: [
-        { url: 'https://analytics.example.com/api/track', postData: 'token=xoxc-decoy-1' },
-      ],
-      cookies: SLACK_COOKIES,
-    });
-
-    const result = await captureSlackTokens(session, {
-      ...captureDeps,
-      now: advancingClock(),
-      timeoutMs: 3000,
-    });
-
-    expect(result.ok).toBe(false);
-    if (result.ok) return;
-    expect(result.reason).toBe('capture_timeout');
   });
 });
 
@@ -950,6 +1068,18 @@ describe('captureSlackTokens logging', () => {
   const serialize = (records: LogRecord[]) =>
     JSON.stringify(records.map((r) => ({ category: r.category, message: r.message, properties: r.properties })));
 
+  it('does not expose CDP errors or workspace URLs in failures, progress or logs', async () => {
+    const records = captureLogs();
+    const progress: string[] = [];
+    const session = makeFakeSession();
+    session.send = async () => { throw new Error('https://private.example/?token=' + XOXC); };
+    const result = await captureSlackTokens(session, {
+      workspaceUrl: ALPHA, onProgress: line => progress.push(line),
+    });
+    expect(result.ok).toBe(false);
+    expect(JSON.stringify([result, progress, serialize(records)])).not.toMatch(/https:|xoxc-/);
+  });
+
   function expectNoSecrets(records: LogRecord[]): void {
     const output = serialize(records);
     for (const secret of [XOXC, LOCAL_XOXC, XOXD_BODY, encodeURIComponent(XOXD_BODY)]) {
@@ -959,15 +1089,15 @@ describe('captureSlackTokens logging', () => {
     expect(output).not.toContain('localConfig_v2');
   }
 
-  it('logs the outcome with team IDs and never a token, cookie or request body', async () => {
+  it('logs the outcome without workspace data, tokens, cookies or request bodies', async () => {
     const records = captureLogs();
     const session = makeFakeSession({
-      requests: [
-        { url: 'https://alpha.slack.com/api/conversations.view', postData: `token=${XOXC}&channel=C1` },
-      ],
       cookies: COOKIES,
       localConfig: JSON.stringify({
-        teams: { T222: { id: 'T222', name: 'Beta', domain: 'beta', token: LOCAL_XOXC } },
+        teams: {
+          T111: { id: 'T111', name: 'Alpha', domain: 'alpha', token: XOXC },
+          T222: { id: 'T222', name: 'Beta', domain: 'beta', token: LOCAL_XOXC },
+        },
       }),
     });
 
@@ -976,16 +1106,17 @@ describe('captureSlackTokens logging', () => {
     expect(result.ok).toBe(true);
     const success = records.find((r) => r.message.join('').startsWith('Token capture succeeded'));
     expect(success?.level).toBe('info');
-    expect(success?.properties).toMatchObject({ workspaces: 2, team_ids: ['T222'] });
-    const cookie = records.find((r) => r.properties.method === 'Storage.getCookies');
+    expect(success?.properties.workspaces).toBe(1);
+    expect(serialize(records)).not.toMatch(/T111|T222|beta|alpha|slack\.com/i);
+    const cookie = records.find((r) => r.properties.method === 'Network.getCookies');
     expect(cookie?.properties.outcome).toBe('found');
     expectNoSecrets(records);
   });
 
   it.each([
-    ['no_cookie', { requests: [{ url: 'https://alpha.slack.com/api/x', postData: JSON_BODY }], cookies: [] }],
+    ['no_cookie', { localConfig: LOCAL_CONFIG, cookies: [] }],
     ['capture_timeout', { cookies: COOKIES }],
-    ['devtools_unreachable', { throwOn: 'Network.enable' }],
+    ['devtools_unreachable', { throwOn: 'Runtime.enable' }],
   ] as const)('logs the typed failure reason %s at warning', async (reason, options) => {
     const records = captureLogs();
 
@@ -1002,21 +1133,18 @@ describe('captureSlackTokens logging', () => {
     expectNoSecrets(records);
   });
 
-  it('logs a failed cookie read and the fallback that found it', async () => {
+  it('fails closed when the scoped cookie read fails without dumping the cookie store', async () => {
     const records = captureLogs();
     const session = makeFakeSession({
-      requests: [{ url: 'https://alpha.slack.com/api/x', postData: JSON_BODY }],
+      localConfig: LOCAL_CONFIG,
       cookies: COOKIES,
-      throwOn: 'Storage.getCookies',
+      throwOn: 'Network.getCookies',
     });
 
     const result = await captureSlackTokens(session, { ...captureDeps, now: advancingClock() });
-
-    expect(result.ok).toBe(true);
-    const failed = records.find((r) => r.message.join('').startsWith('Session cookie via Storage.getCookies failed'));
+    expect(result).toMatchObject({ ok: false, reason: 'no_cookie' });
+    const failed = records.find((r) => r.properties.method === 'Network.getCookies');
     expect(failed?.level).toBe('debug');
-    const found = records.find((r) => r.properties.method === 'Network.getCookies');
-    expect(found?.properties.outcome).toBe('found');
     expectNoSecrets(records);
   });
 
@@ -1035,7 +1163,7 @@ describe('captureSlackTokens logging', () => {
 });
 
 it.each(['https://user@team.slack.com/', 'https://team%2eslack.com/', 'https://team.slack.com:444',
-  'https://team.slack.com/?query=1', 'https://team.slack.com/#fragment'])('refuses unsafe raw localConfig origin %s', url => {
+  'https://team.slack.com/?query=1', 'https://team.slack.com/#fragment'])('refuses unsafe raw localConfig origin %s', async url => {
   const raw = JSON.stringify({ teams: { T1: { url, token: 'xoxc-FAKE' } } });
-  expect(extractWorkspacesFromLocalConfig(raw)).toEqual([]);
+  expect(await readConfig(raw, 'https://team.slack.com')).toEqual([]);
 });

@@ -1,30 +1,10 @@
-import { canonicalWorkspaceOrigin } from './slack-url-policy.ts';
 /**
- * Capture Slack browser-session tokens by observing a real signed-in browser.
- *
- * Slack's web client authenticates with a pair: an `xoxc-*` API token sent in
- * request bodies, and an `xoxd-*` value in the `d` cookie. The cookie is
- * HttpOnly, so page JavaScript cannot read it — it has to come from the
- * browser's own cookie store, which is why this drives CDP rather than, say,
- * injecting a script.
- *
- * Two sources are combined:
- *   - intercepted API requests, which prove a token is live and in use; and
- *   - `localConfig_v2` in localStorage, which lists every workspace the user
- *     is signed into, including ones they have not opened this session.
- * The union means one sign-in enrols every workspace. localStorage is Slack
- * client internals and may change shape without notice, so a failure to read
- * it degrades to whatever interception found rather than failing the run.
- *
- * The pure extractors below carry the parsing rules and are exported so the
- * tests can pin every request encoding Slack is known to use.
- *
- * Logging names outcomes, counts and team IDs only — never a token, a cookie,
- * a request body or a `localConfig_v2` payload.
+ * Retained for offline testing. Automatic login remains disabled.
+ * Capture accepts one workspace. It does not restrict browser egress.
  */
 
+import { canonicalWorkspaceOrigin } from './slack-url-policy.ts';
 import { getLogger } from '@logtape/logtape';
-import { errorMessageForLog } from './tildify.ts';
 import { connectCdpSocket, createCdpSession, type CdpSession } from './cdp-client.ts';
 import {
   launchBrowser,
@@ -36,6 +16,8 @@ import {
 const logger = getLogger(['slackcli', 'browser-auth']);
 
 export type CaptureFailure =
+  | 'invalid_workspace'
+  | 'ambiguous_workspace'
   | 'devtools_unreachable'
   | 'capture_timeout'
   | 'browser_closed'
@@ -49,228 +31,80 @@ export interface CapturedWorkspace {
 }
 
 export type CaptureResult =
-  | { ok: true; xoxd: string; workspaces: CapturedWorkspace[] }
+  | { ok: true; xoxd: string; workspaces: [CapturedWorkspace] }
   | { ok: false; reason: CaptureFailure; message: string };
 
 type CaptureFailureResult = Extract<CaptureResult, { ok: false }>;
 
-/** Slack API endpoints carrying the token we want. */
-const SLACK_API_URL = /^https:\/\/([\w-]+(?:\.enterprise)?)\.slack\.com\/api\//i;
+// Keep this ASCII-only check identical in the host and the page. Case folding
+// or URL parsing first can turn a non-ASCII input into an allowed hostname.
+const RAW_WORKSPACE_URL = /^https:\/\/[a-z0-9-]{1,63}(?:\.enterprise)?\.slack\.com(?::443)?\/?$/i;
 
-/**
- * Gate every URL that will be paired with a session token.
- *
- * Load-bearing security boundary, not a tidiness check. Workspace URLs are
- * read out of the page's own localStorage, which is only as trustworthy as
- * whatever the browser happens to have open — and the URL becomes the host
- * that `slack-client.ts` sends the `d` cookie to. Without this gate a
- * non-Slack page can name any origin and receive the user's live session
- * credential in cleartext.
- */
-export function isSlackWorkspaceUrl(candidate: string): boolean {
-  try { canonicalWorkspaceOrigin(candidate); return true; } catch { return false; }
+// These known shared hosts are excluded from capture. The list is incomplete.
+// A matching hostname alone cannot prove that a workspace exists.
+const SERVICE_ORIGINS = new Set([
+  'api', 'enterprise', 'files', 'files-edge', 'hooks', 'join', 'status', 'uploads', 'www',
+].map(name => `https://${name}.slack.com`));
+
+function captureOrigin(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  if (!RAW_WORKSPACE_URL.test(value)) return null;
+  try {
+    const origin = canonicalWorkspaceOrigin(value);
+    return SERVICE_ORIGINS.has(origin) ? null : origin;
+  } catch {
+    return null;
+  }
 }
 
-/**
- * Where to send the browser by default.
- *
- * Must be `/client`, not `https://app.slack.com/`. Measured 2026-08-01: a
- * returning user with a live session cookie who opens `app.slack.com/` is
- * redirected to the marketing site (`slack.com/intl/...`), which issues no API
- * calls and defines no `localConfig_v2` — so capture sees nothing and times
- * out, even though the session is perfectly valid. `/client` loads the real
- * workspace client (~47 token-bearing calls within seconds) and, for a
- * signed-out user, still redirects to sign-in first. A workspace host such as
- * `https://myteam.slack.com/` behaves identically; both end up at
- * `app.slack.com/client/<team>/<channel>`.
- */
+export function isSlackWorkspaceUrl(candidate: string): boolean {
+  return captureOrigin(candidate) !== null;
+}
+
 export const SLACK_CLIENT_URL = 'https://app.slack.com/client';
 
-/**
- * Pull an `xoxc-*` token out of a request body.
- *
- * Slack uses three encodings depending on the endpoint, and all three occur in
- * normal client traffic — `curl-parser.ts` already carries the multipart and
- * JSON cases for the copy-as-cURL flow, and urlencoded shows up on the boot
- * calls. Missing one means missing workspaces, so all three are handled here.
- */
-export function extractXoxcFromPostData(postData: string): string | null {
-  if (!postData?.includes('xoxc-')) return null;
-
-  const patterns = [
-    // multipart/form-data — the boundary puts the value on its own line.
-    /name="token"[\s\S]*?(xoxc-[a-zA-Z0-9-]+)/,
-    // application/json
-    /"token"\s*:\s*"(xoxc-[a-zA-Z0-9-]+)"/,
-    // application/x-www-form-urlencoded
-    /(?:^|&)token=(xoxc-[a-zA-Z0-9-]+)/,
-  ];
-
-  for (const pattern of patterns) {
-    const match = pattern.exec(postData);
-    if (match?.[1]) return match[1];
-  }
-  return null;
-}
-
-/**
- * Find the `d` cookie and decode it.
- *
- * Cookies are queried unfiltered and matched on domain here rather than via a
- * `urls` filter, so an enterprise-grid host (`foo.enterprise.slack.com`) is
- * covered without enumerating hostnames. The stored value is percent-encoded,
- * matching what `curl-parser.ts` decodes out of a copied Cookie header.
- */
+// Count scoped candidates before decoding. An invalid value must never
+// cause a second cookie to win by default.
 export function extractXoxdFromCookies(
-  cookies: Array<{ name?: string; domain?: string; value?: string }>
+  cookies: Array<{ name?: string; domain?: string; hostOnly?: boolean; value?: string }>,
+  workspaceUrl: string
 ): string | null {
-  const match = cookies.find(
-    (c) =>
-      c.name === 'd' &&
-      typeof c.value === 'string' &&
-      c.value.length > 0 &&
-      isSlackCookieDomain(c.domain ?? '')
-  );
-  if (!match?.value) return null;
+  const origin = captureOrigin(workspaceUrl);
+  if (!origin) return null;
+  const host = new URL(origin).hostname;
+  if (!Array.isArray(cookies)) return null;
+  let value: string | undefined;
+  for (const cookie of cookies) {
+    if (cookie?.name !== 'd') continue;
+    // Check ASCII before case folding, just as for workspace URLs.
+    if (typeof cookie.domain !== 'string' || !/^\.?[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*$/.test(cookie.domain)) return null;
+    if (cookie.hostOnly !== undefined && typeof cookie.hostOnly !== 'boolean') return null;
 
-  // A malformed percent-sequence makes decodeURIComponent throw; this
-  // function's contract is `string | null`, and the caller reports a missing
-  // cookie rather than the real cause if it escapes.
-  let decoded: string;
+    // CDP marks domain cookies with a leading dot. Some sources specify hostOnly directly.
+    const hostOnly = cookie.hostOnly ?? !cookie.domain.startsWith('.');
+    const domain = cookie.domain.toLowerCase().replace(/^\./, '');
+    if (domain !== 'slack.com' && !domain.endsWith('.slack.com')) continue;
+    if (domain !== host && (hostOnly || !host.endsWith(`.${domain}`))) continue;
+    if (value !== undefined || typeof cookie.value !== 'string') return null;
+    value = cookie.value;
+  }
+  if (!value) return null;
   try {
-    decoded = decodeURIComponent(match.value);
+    const decoded = decodeURIComponent(value);
+    // Require a payload before any padding. This checks syntax only.
+    return /^xoxd-[A-Za-z0-9+/_-][A-Za-z0-9+/_=-]*$/.test(decoded) ? decoded : null;
   } catch {
     return null;
   }
-  return decoded.startsWith('xoxd-') ? decoded : null;
-}
-
-/**
- * Cookie-domain match, anchored on a dot boundary.
- *
- * Cookie domains may carry a leading dot (`.slack.com`). A substring test
- * would accept `notslack.com.evil.net` and hand that page's `d` value back as
- * if it were the real session.
- */
-function isSlackCookieDomain(domain: string): boolean {
-  const normalized = domain.toLowerCase().replace(/^\./, '');
-  return normalized === 'slack.com' || normalized.endsWith('.slack.com');
-}
-
-/**
- * Read every signed-in workspace out of a `localConfig_v2` payload.
- *
- * Defensive throughout: this is undocumented client state, and a shape change
- * must cost us the extra workspaces, never the run.
- */
-export function extractWorkspacesFromLocalConfig(raw: string): CapturedWorkspace[] {
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return [];
-  }
-
-  const teams = (parsed as { teams?: unknown } | null)?.teams;
-  if (!teams || typeof teams !== 'object') return [];
-
-  // Per-team: one malformed entry drops that team, not its siblings.
-  return Object.values(teams)
-    .map(toCapturedWorkspace)
-    .filter((workspace): workspace is CapturedWorkspace => workspace !== null);
-}
-
-/** The `localConfig_v2` team fields we read — each still to be narrowed. */
-interface LocalConfigTeam {
-  token?: unknown;
-  url?: unknown;
-  domain?: unknown;
-  id?: unknown;
-  name?: unknown;
-}
-
-/** One `localConfig_v2` team entry as a workspace, or null if unusable. */
-function toCapturedWorkspace(entry: unknown): CapturedWorkspace | null {
-  const team = (entry ?? {}) as LocalConfigTeam;
-  const token = team.token;
-  if (typeof token !== 'string' || !token.startsWith('xoxc-')) return null;
-
-  const workspaceUrl = workspaceUrlForTeam(team);
-  // The gate: this URL is about to be paired with the live session cookie.
-  if (!workspaceUrl || !isSlackWorkspaceUrl(workspaceUrl)) return null;
-
-  return {
-    workspaceUrl,
-    xoxc: token,
-    ...(typeof team.id === 'string' ? { teamId: team.id } : {}),
-    ...(typeof team.name === 'string' ? { teamName: team.name } : {}),
-  };
-}
-
-/**
- * The team's origin: from `url` when it is a non-empty string, else built from
- * `domain`. An unparseable `url` yields null — it does not fall back to
- * `domain`.
- */
-function workspaceUrlForTeam(team: LocalConfigTeam): string | null {
-  // Raw stored origins use the same policy as manual and loaded credentials.
-  if (typeof team.url === 'string' && team.url) return safeOrigin(team.url);
-  if (typeof team.domain === 'string' && team.domain) {
-    return `https://${encodeURIComponent(team.domain)}.slack.com`;
-  }
-  return null;
-}
-
-/**
- * Merge intercepted and localStorage-derived workspaces.
- *
- * Keyed on workspace URL. Intercepted tokens are preferred on conflict: they
- * were observed authenticating a live request, whereas a localStorage entry
- * can be a stale leftover from a workspace the user has since left.
- */
-export function mergeWorkspaces(
-  intercepted: CapturedWorkspace[],
-  fromLocalConfig: CapturedWorkspace[]
-): CapturedWorkspace[] {
-  const byUrl = new Map<string, CapturedWorkspace>();
-  for (const workspace of fromLocalConfig) {
-    byUrl.set(workspace.workspaceUrl, workspace);
-  }
-  for (const workspace of intercepted) {
-    const existing = byUrl.get(workspace.workspaceUrl);
-    byUrl.set(
-      workspace.workspaceUrl,
-      existing ? { ...existing, ...workspace } : workspace
-    );
-  }
-  return [...byUrl.values()];
-}
-
-/** Validated workspace origin, or null when policy rejects it. */
-function safeOrigin(url: string): string | null {
-  try {
-    return canonicalWorkspaceOrigin(url);
-  } catch {
-    return null;
-  }
-}
-
-/** Workspace origin for a Slack API URL, or null when it is not one. */
-export function slackOriginFromApiUrl(url: string): string | null {
-  const match = SLACK_API_URL.exec(url);
-  if (!match) return null;
-  const origin = `https://${match[1]}.slack.com`;
-  // Rejects the client host, which serves every workspace and belongs to none.
-  return isSlackWorkspaceUrl(origin) ? origin : null;
 }
 
 export interface CaptureOptions {
+  /** The only workspace the caller has explicitly selected. */
+  workspaceUrl: string;
   /** Overall budget for the user to finish signing in. */
   timeoutMs?: number;
   /** Only affects guidance text: with no window, "sign in" is unactionable. */
   headless?: boolean;
-  /** Where to send the browser; defaults to the Slack web client. */
-  startUrl?: string;
   onProgress?: (line: string) => void;
   /** Seams for tests. */
   sleep?: (ms: number) => Promise<void>;
@@ -282,20 +116,20 @@ const defaultSleep = (ms: number): Promise<void> =>
 
 const POLL_INTERVAL_MS = 500;
 
-/** Ceiling on waiting for additional workspaces to finish booting. */
-const SETTLE_BUDGET_MS = 3_000;
-
-/**
- * Drive an attached CDP session until Slack tokens are captured.
- *
- * Takes an established session rather than opening one so the whole capture
- * policy — what counts as a hit, when to give up, how sources combine — is
- * testable against a fake session with no browser involved.
- */
+// Do not enable network events or infer credentials from request bodies.
+// The attached session can deliver traffic from unrelated documents.
 export async function captureSlackTokens(
   session: CdpSession,
-  options: CaptureOptions = {}
+  options: CaptureOptions
 ): Promise<CaptureResult> {
+  const workspaceUrl = captureOrigin(options?.workspaceUrl);
+  if (!workspaceUrl) {
+    return logFailure({
+      ok: false,
+      reason: 'invalid_workspace',
+      message: 'Select one HTTPS Slack workspace origin before capture.',
+    });
+  }
   const timeoutMs = options.timeoutMs ?? 5 * 60 * 1000;
   const sleep = options.sleep ?? defaultSleep;
   const now = options.now ?? (() => Date.now());
@@ -306,56 +140,40 @@ export async function captureSlackTokens(
     headless: Boolean(options.headless),
   });
 
-  const intercepted = new Map<string, CapturedWorkspace>();
-  registerInterceptors(session, intercepted);
-
-  const setupFailure = await startCapture(session, options.startUrl ?? SLACK_CLIENT_URL);
+  const setupFailure = await startCapture(session);
   if (setupFailure) return logFailure(setupFailure);
 
   onProgress('Waiting for Slack sign-in in the browser window…');
 
-  // Poll BOTH sources. Interception proves a token is live, but it only sees
-  // the attached tab and only while Slack happens to be calling — so waiting
-  // on it alone means a valid, fully signed-in session can time out. Reading
-  // localStorage each tick makes the two sources genuine alternatives rather
-  // than a primary and a decoration: either one alone is enough to finish.
   const deadline = now() + timeoutMs;
-  const poll: PollState = { fromLocalConfig: [], consecutiveProbeFailures: 0 };
-  let outcome: PollOutcome = 'waiting';
-  while (outcome === 'waiting' && now() < deadline) {
-    outcome = await pollOnce(session, intercepted, poll);
-    if (outcome === 'waiting') await sleep(POLL_INTERVAL_MS);
+  let local: CapturedWorkspace | 'ambiguous_workspace' | null = null;
+  let probeFailures = 0;
+  while (now() < deadline) {
+    local = await readWorkspaceFromLocalStorage(session, workspaceUrl);
+    if (local === 'ambiguous_workspace') {
+      return logFailure({
+        ok: false,
+        reason: 'ambiguous_workspace',
+        message: 'Multiple records match the selected workspace.',
+      });
+    }
+    if (local) break;
+    if (await sessionAlive(session)) {
+      probeFailures = 0;
+    } else if (++probeFailures >= LIVENESS_FAILURES_BEFORE_DEAD) {
+      return logFailure({
+        ok: false,
+        reason: 'browser_closed',
+        message: 'The browser was closed before sign-in completed.',
+      });
+    }
+    await sleep(POLL_INTERVAL_MS);
   }
 
-  if (outcome === 'session_lost') {
-    return logFailure({
-      ok: false,
-      reason: 'browser_closed',
-      message:
-        'The browser was closed before sign-in completed.\n' +
-        '   Run the command again and leave the window open until it finishes.',
-    });
-  }
-
-  // Checked against the sources rather than `outcome`: a token intercepted
-  // during the final sleep still counts.
-  if (poll.fromLocalConfig.length === 0 && intercepted.size === 0) {
-    return logFailure(captureTimeout(options.headless));
-  }
-
-  const fromLocalConfig = await settleWorkspaces(session, poll.fromLocalConfig, {
-    deadline,
-    sleep,
-    now,
-  });
-
-  logger.info('Slack session detected: {intercepted} intercepted, {local_config} from localStorage', {
-    intercepted: intercepted.size,
-    local_config: fromLocalConfig.length,
-  });
+  if (!local) return logFailure(captureTimeout(options.headless));
   onProgress('Session detected — reading tokens…');
 
-  const xoxd = await readSessionCookie(session);
+  const xoxd = await readSessionCookie(session, workspaceUrl);
   if (!xoxd) {
     return logFailure({
       ok: false,
@@ -366,12 +184,8 @@ export async function captureSlackTokens(
     });
   }
 
-  const workspaces = mergeWorkspaces([...intercepted.values()], fromLocalConfig);
-  logger.info('Token capture succeeded: {workspaces} workspaces', {
-    workspaces: workspaces.length,
-    team_ids: workspaces.flatMap((w) => (w.teamId ? [w.teamId] : [])),
-  });
-  return { ok: true, xoxd, workspaces };
+  logger.info('Token capture succeeded', { workspaces: 1 });
+  return { ok: true, xoxd, workspaces: [local] };
 }
 
 /** Record a capture failure's typed reason; the message is guidance, not data. */
@@ -380,80 +194,18 @@ function logFailure(result: CaptureFailureResult): CaptureResult {
   return result;
 }
 
-/**
- * Record the first `xoxc-*` token seen on each workspace's API traffic.
- *
- * Writes into the caller's map: the capture reads it after every poll, so
- * the handler and the loop must share the one instance.
- */
-function registerInterceptors(
-  session: CdpSession,
-  intercepted: Map<string, CapturedWorkspace>
-): void {
-  session.on('Network.requestWillBeSent', (params: any) => {
-    const url = params?.request?.url;
-    const postData = params?.request?.postData;
-    if (typeof url !== 'string' || typeof postData !== 'string') return;
-
-    const origin = slackOriginFromApiUrl(url);
-    if (!origin || intercepted.has(origin)) return;
-
-    const xoxc = extractXoxcFromPostData(postData);
-    if (xoxc) {
-      intercepted.set(origin, { workspaceUrl: origin, xoxc });
-      logger.debug('xoxc token found on an intercepted API request ({count} workspaces so far)', {
-        count: intercepted.size,
-      });
-    }
-  });
-}
-
-/** Enable the CDP domains the capture uses and open Slack. Null on success. */
-async function startCapture(
-  session: CdpSession,
-  startUrl: string
-): Promise<CaptureFailureResult | null> {
+async function startCapture(session: CdpSession): Promise<CaptureFailureResult | null> {
   try {
-    await session.send('Network.enable');
     await session.send('Runtime.enable');
-    await session.send('Page.navigate', { url: startUrl });
+    await session.send('Page.navigate', { url: SLACK_CLIENT_URL });
     return null;
-  } catch (err: any) {
-    logger.warn('Capture setup failed: {error}', { error: errorMessageForLog(err) });
+  } catch {
     return {
       ok: false,
       reason: 'devtools_unreachable',
-      message: `Lost the browser connection: ${err?.message ?? 'unknown error'}`,
+      message: 'Lost the browser connection.',
     };
   }
-}
-
-type PollOutcome = 'waiting' | 'found' | 'session_lost';
-
-interface PollState {
-  /** The latest localStorage read. */
-  fromLocalConfig: CapturedWorkspace[];
-  consecutiveProbeFailures: number;
-}
-
-/**
- * One tick of the sign-in wait: read localStorage, stop if either source has
- * a token, otherwise probe that the browser is still there.
- */
-async function pollOnce(
-  session: CdpSession,
-  intercepted: Map<string, CapturedWorkspace>,
-  state: PollState
-): Promise<PollOutcome> {
-  state.fromLocalConfig = await readWorkspacesFromLocalStorage(session);
-  if (state.fromLocalConfig.length > 0 || intercepted.size > 0) return 'found';
-
-  if (await sessionAlive(session)) {
-    state.consecutiveProbeFailures = 0;
-  } else if (++state.consecutiveProbeFailures >= LIVENESS_FAILURES_BEFORE_DEAD) {
-    return 'session_lost';
-  }
-  return 'waiting';
 }
 
 function captureTimeout(headless: boolean | undefined): CaptureFailureResult {
@@ -472,80 +224,84 @@ function captureTimeout(headless: boolean | undefined): CaptureFailureResult {
   };
 }
 
-/**
- * Wait for additional workspaces to finish booting.
- *
- * A workspace beyond the first surfaces a beat later, as the client boots
- * each one — so re-read until the count stops growing rather than waiting a
- * fixed interval. Two stable reads end it, which costs the common
- * single-workspace case one poll instead of the full settle budget.
- */
-async function settleWorkspaces(
-  session: CdpSession,
-  initial: CapturedWorkspace[],
-  timing: { deadline: number; sleep: (ms: number) => Promise<void>; now: () => number }
-): Promise<CapturedWorkspace[]> {
-  let fromLocalConfig = initial;
-  const settleDeadline = Math.min(timing.now() + SETTLE_BUDGET_MS, timing.deadline);
-  let stableReads = 0;
-  while (timing.now() < settleDeadline && stableReads < 2) {
-    await timing.sleep(POLL_INTERVAL_MS);
-    const settled = await readWorkspacesFromLocalStorage(session);
-    if (settled.length > fromLocalConfig.length) {
-      fromLocalConfig = settled;
-      stableReads = 0;
-    } else {
-      stableReads += 1;
-    }
-  }
-  return fromLocalConfig;
-}
-
-/**
- * Read the `d` cookie from the browser's whole cookie store.
- *
- * `Storage.getCookies` is the browser-wide call. `Network.getCookies` returns
- * cookies *for the current URL* — which happens to work while the tab sits on
- * Slack, and silently returns nothing when sign-in has parked it on an SSO or
- * IdP origin. It stays as a fallback for older protocol builds.
- */
-async function readSessionCookie(session: CdpSession): Promise<string | null> {
-  for (const method of ['Storage.getCookies', 'Network.getCookies'] as const) {
-    try {
-      const result = await session.send<{ cookies?: any[] }>(method);
-      const found = extractXoxdFromCookies(result?.cookies ?? []);
-      logger.debug('Session cookie via {method}: {outcome} ({cookies} cookies)', {
-        method,
-        outcome: found ? 'found' : 'not found',
-        cookies: result?.cookies?.length ?? 0,
-      });
-      if (found) return found;
-    } catch (err) {
-      logger.debug('Session cookie via {method} failed: {error}', { method, error: errorMessageForLog(err) });
-      // Try the next method; a session that is truly gone fails both and the
-      // caller reports no_cookie.
-    }
-  }
-  return null;
-}
-
-/** Read signed-in workspaces from Slack's localStorage. Never throws. */
-async function readWorkspacesFromLocalStorage(
-  session: CdpSession
-): Promise<CapturedWorkspace[]> {
+/** Never fall back to dumping the entire browser cookie store. */
+async function readSessionCookie(session: CdpSession, workspaceUrl: string): Promise<string | null> {
   try {
-    const evaluated = await session.send<{ result?: { value?: string } }>(
-      'Runtime.evaluate',
-      {
-        expression: "localStorage.getItem('localConfig_v2')",
-        returnByValue: true,
-      }
-    );
-    const raw = evaluated?.result?.value;
-    return typeof raw === 'string' ? extractWorkspacesFromLocalConfig(raw) : [];
+    // CDP filters by path. A root query would miss competing API cookies.
+    const result = await session.send('Network.getCookies', { urls: [`${workspaceUrl}/api/auth.test`] });
+    const found = extractXoxdFromCookies(result.cookies ?? [], workspaceUrl);
+    logger.debug('Session cookie {outcome}', {
+      method: 'Network.getCookies',
+      outcome: found ? 'found' : 'not found',
+    });
+    return found;
   } catch {
-    // Undocumented client state, and the tab may be mid-navigation.
-    return [];
+    logger.debug('Session cookie read failed', { method: 'Network.getCookies' });
+    return null;
+  }
+}
+
+// Check both the document's security origin and its URL in the same synchronous
+// evaluation as getItem. A separate origin probe can race with navigation.
+// Only project fields for the exact requested origin across the CDP boundary.
+function workspaceExpression(workspaceUrl: string): string {
+  return `(() => {
+    const client = 'https://app.slack.com';
+    if (location.origin !== client || globalThis.origin !== client) return null;
+    const target = ${JSON.stringify(workspaceUrl)};
+    try {
+      const teams = JSON.parse(localStorage.getItem('localConfig_v2'))?.teams;
+      if (!teams || typeof teams !== 'object') return null;
+      let match = null;
+      for (const team of Object.values(teams)) {
+        if (!team || typeof team !== 'object') continue;
+        let url = team.url;
+        if ((url === undefined || url === '') && typeof team.domain === 'string') {
+          url = 'https://' + team.domain + '.slack.com';
+        }
+        if (typeof url !== 'string' || !${RAW_WORKSPACE_URL}.test(url)) continue;
+        const lower = url.toLowerCase();
+        if (lower !== target && lower !== target + '/' &&
+            lower !== target + ':443' && lower !== target + ':443/') continue;
+        if (match) return 'ambiguous_workspace';
+        match = { url, team };
+      }
+      if (!match) return null;
+      const { url, team } = match;
+      if (typeof team.token !== 'string' || !/^xoxc-[a-zA-Z0-9-]+$/.test(team.token)) return null;
+      return {
+        url, token: team.token,
+        id: typeof team.id === 'string' ? team.id : undefined,
+        name: typeof team.name === 'string' ? team.name : undefined,
+      };
+    } catch {}
+    return null;
+  })()`;
+}
+
+async function readWorkspaceFromLocalStorage(
+  session: CdpSession,
+  workspaceUrl: string
+): Promise<CapturedWorkspace | 'ambiguous_workspace' | null> {
+  try {
+    const evaluated = await session.send('Runtime.evaluate', {
+      expression: workspaceExpression(workspaceUrl),
+      returnByValue: true,
+    });
+    const team = evaluated.result?.value;
+    if (evaluated.exceptionDetails) return null;
+    if (team === 'ambiguous_workspace') return team;
+    if (captureOrigin(team?.url) !== workspaceUrl) return null;
+    if (typeof team.token !== 'string' || !/^xoxc-[a-zA-Z0-9-]+$/.test(team.token)) return null;
+    return {
+      workspaceUrl,
+      xoxc: team.token,
+      ...(typeof team.id === 'string' ? { teamId: team.id } : {}),
+      ...(typeof team.name === 'string' ? { teamName: team.name } : {}),
+    };
+  } catch {
+    // The execution context can disappear during navigation.
+    return null;
   }
 }
 
@@ -641,16 +397,15 @@ export async function openBrowserSession(
     };
 
     return { ok: true, session, stop };
-  } catch (err: any) {
-    logger.warn('Could not attach to the browser: {error}', {
-      error: errorMessageForLog(err),
+  } catch {
+    logger.warn('Could not attach to the browser', {
       reason: 'devtools_unreachable',
     });
     await launched.stop();
     return {
       ok: false,
       reason: 'devtools_unreachable',
-      message: err?.message ?? 'Could not attach to the browser.',
+      message: 'Could not attach to the browser.',
     };
   }
 }
