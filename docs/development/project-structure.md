@@ -57,7 +57,7 @@ They hold no Slack API knowledge.
 | `auth.ts` | Login orchestration; returns a configured `SlackClient`. The only place that decides a token is valid. |
 | `workspaces.ts` | Multi-workspace persistence, profile-key derivation and resolution. |
 | `secret-store.ts` | Credential storage seam: the `SecretStore` interface, the inline `FileSecretStore` and read/delete-only macOS `MacOSKeychainSecretStore` backend, `RoutingSecretStore`, and helpers that split a config into metadata and secrets. |
-| `browser-auth.ts` | Captures `xoxd`/`xoxc` from a signed-in browser; pure extractors are exported for tests. |
+| `browser-auth.ts` | Retained single-workspace capture helper. Automatic login is disabled. |
 | `browser-launcher.ts` | Finds and launches a local Chromium-family browser; owns the profile directory. |
 | `cdp-client.ts` | Minimal Chrome DevTools Protocol client over Bun's WebSocket. |
 | `curl-parser.ts` | Extracts tokens from a DevTools cURL command. |

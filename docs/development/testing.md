@@ -125,5 +125,13 @@ creating sockets; it does not test real TLS, DNS or live Slack behavior.
 `workspace-security.test.ts` tests modes and linked-path rejection. Explicit log
 tests opt in. No real Slack, Keychain, clipboard or browser profile is used.
 The removed updater/capture orchestration is replaced by offline refusal tests;
-retained browser helper tests use fake transports. Inherited Sonar jobs are
-original-repository-only. Test job failures are no longer masked.
+retained browser helper tests use fake transports. `browser-auth.test.ts`
+evaluates the storage expression in synthetic JavaScript contexts and changes
+the document origin between evaluations to test navigation races. Synthetic
+requests use body getters to detect any read, including when the declared
+encoding or multipart boundary is wrong. Tests check that capture never
+subscribes to traffic. They also check that duplicate workspace records stop
+projection, that malformed or competing cookies fail in either order, and
+that known shared hosts are rejected before the first CDP command.
+Inherited Sonar jobs are original-repository-only. Test job failures are no
+longer masked.

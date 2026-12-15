@@ -117,6 +117,62 @@ describe('createCdpSession', () => {
     expect(count).toBe(2);
   });
 
+  it('can remove one subscription during dispatch without skipping the next listener', () => {
+    const socket = makeFakeSocket();
+    const session = createCdpSession(socket);
+    const seen: string[] = [];
+    const remove = session.on('E', () => {
+      seen.push('first');
+      remove();
+    });
+    session.on('E', () => seen.push('second'));
+    socket.emit({ method: 'E' });
+    remove();
+    socket.emit({ method: 'E' });
+    expect(seen).toEqual(['first', 'second', 'second']);
+  });
+
+  it('defers a self-resubscription until the next event', () => {
+    const socket = makeFakeSocket();
+    const session = createCdpSession(socket);
+    let calls = 0;
+    let peers = 0;
+    function resubscribe() {
+      calls++;
+      remove();
+      // Bound the old live-Set loop so a regression fails without hanging.
+      if (calls < 4) remove = session.on('E', resubscribe);
+    }
+    let remove = session.on('E', resubscribe);
+    session.on('E', () => peers++);
+
+    socket.emit({ method: 'E' });
+    expect([calls, peers]).toEqual([1, 1]);
+    socket.emit({ method: 'E' });
+    expect([calls, peers]).toEqual([2, 2]);
+  });
+
+  it('skips cancelled subscriptions and defers new ones while other listeners run', () => {
+    const socket = makeFakeSocket();
+    const session = createCdpSession(socket);
+    const seen: string[] = [];
+    const shared = () => seen.push('shared');
+    const removeFirst = session.on('E', () => {
+      removeFirst();
+      cancel();
+      session.on('E', () => seen.push('new'));
+      throw new Error('listener failed');
+    });
+    const cancel = session.on('E', shared);
+    session.on('E', shared);
+    session.on('E', () => seen.push('last'));
+
+    socket.emit({ method: 'E' });
+    expect(seen).toEqual(['shared', 'last']);
+    socket.emit({ method: 'E' });
+    expect(seen).toEqual(['shared', 'last', 'shared', 'last', 'new']);
+  });
+
   it('keeps dispatching after a listener throws', () => {
     const socket = makeFakeSocket();
     const session = createCdpSession(socket);
@@ -194,7 +250,7 @@ describe('createCdpSession', () => {
 describe('createCdpSession logging', () => {
   afterEach(() => resetSync());
 
-  it('logs a protocol error by method and message, never params, results or events', async () => {
+  it('logs the method without protocol error text, params, results or events', async () => {
     const records = captureLogs();
     const socket = makeFakeSocket();
     const session = createCdpSession(socket);
@@ -210,21 +266,29 @@ describe('createCdpSession logging', () => {
     });
 
     const failing = session.send('Runtime.evaluate', { expression: XOXC });
-    socket.emit({ id: 2, error: { message: 'Cannot find context with specified id' } });
-    await expect(failing).rejects.toThrow(CdpError);
+    socket.emit({ id: 2, error: { message: 'https://private.example/?token=' + XOXC } });
+    await expect(failing).rejects.toThrow('CDP Runtime.evaluate failed: protocol error');
 
     const warning = records.find((r) => r.level === 'warning');
     expect(warning?.category).toEqual(['slackcli', 'cdp']);
-    expect(warning?.properties).toMatchObject({
-      method: 'Runtime.evaluate',
-      error: 'Cannot find context with specified id',
-    });
+    expect(warning?.properties.method).toBe('Runtime.evaluate');
 
     const output = serialize(records);
+    expect(output).not.toContain('private.example');
     expect(output).not.toContain(XOXC);
     expect(output).not.toContain(XOXD_BODY);
     expect(output).not.toContain(encodeURIComponent(XOXD_BODY));
     expect(output).not.toContain('postData');
+  });
+
+  it('keeps transport error details out of logs and exceptions', async () => {
+    const records = captureLogs();
+    const socket = makeFakeSocket();
+    socket.send = () => { throw new Error('https://private.example/?token=' + XOXC); };
+    const session = createCdpSession(socket);
+    await expect(session.send('Page.navigate')).rejects.toThrow('CDP Page.navigate failed: send failed');
+    expect(serialize(records)).not.toContain('private.example');
+    expect(serialize(records)).not.toContain(XOXC);
   });
 
   it('logs a command timeout with its budget', async () => {

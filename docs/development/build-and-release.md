@@ -94,8 +94,10 @@ refuses to build if the pushed tag disagrees with it.
 **`test.yml`** — `bun test`, plus an integration job that builds the binary and
 smoke-tests it.
 
-Other policy workflows: `pr-linked-issue.yml` (a PR must link an open issue),
-`signed-commits.yml`, and `stale.yml`.
+`pr-linked-issue.yml` requires an open issue labelled `ready-for-pr`. It skips
+PRs labelled `no-issue-needed` or repositories where GitHub confirms that Issues
+are disabled. If the repository lookup fails or returns an unknown setting,
+the check fails. Other policy workflows are `signed-commits.yml` and `stale.yml`.
 
 ### SonarQube Cloud
 
@@ -215,7 +217,7 @@ policy. No background check, cache read/write or environment override exists.
 
 Release, Homebrew, Pages and Sonar jobs have an original-repository guard.
 They do not publish inherited destinations from this fork. Unit-test failures
-block `test.yml`. The CLI version comes from `package.json` (`0.13.0-till.1`).
+block `test.yml`. The CLI version comes from `package.json` (`0.13.0-till.2`).
 The exact Axios 1.20.0 override is lockfile-bound; all development installs use
 `--ignore-scripts`, including frozen verification installs. No real account,
 Keychain or browser session is needed for testing. See [PRIVACY.md](../../PRIVACY.md).

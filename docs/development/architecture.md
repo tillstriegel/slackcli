@@ -257,21 +257,33 @@ These modules remain unit-tested for maintenance. No CLI automatic-login path ca
    all. The transport edge (`connectCdpSocket`) is kept a few lines long;
    everything decidable lives in `createCdpSession`, behind a `CdpSocket` seam so
    it unit-tests without a browser.
-3. **`browser-auth.ts`** — captures the pair. The `xoxc-*` token comes from
-   intercepted API requests (which proves it is live); the `xoxd-*` value comes
-   from the browser's cookie store, because the `d` cookie is `HttpOnly` and page
-   JavaScript cannot read it. It also reads `localConfig_v2` from localStorage to
-   enumerate workspaces the user is signed into but has not opened — that union
-   is why one sign-in enrols every workspace. localStorage is Slack client
-   internals and may change shape without notice, so a failure to read it
-   degrades to whatever interception found rather than failing the run.
+3. **`browser-auth.ts`** requires one explicit HTTPS origin before sending
+   a CDP command. It accepts a single workspace label under `slack.com` or
+   `enterprise.slack.com` and rejects known shared hosts such as
+   `join.slack.com` and `status.slack.com`. This list is incomplete. URL
+   checks alone cannot prove that a host serves a workspace.
 
-Security invariants worth preserving if you work here: only `https://` URLs on a
-`slack.com` host are ever paired with the session cookie, and that check is
-re-done at the point the credential is used rather than being delegated; the
-browser is closed whether or not capture succeeded; and `auth logout` deletes the
-browser profile, because while it exists it can re-mint working tokens with no
-prompt.
+   The helper does not enable network events, subscribe to requests or read
+   request bodies. Its only source for the workspace token is `localConfig_v2`.
+   In one synchronous evaluation it checks both the document and location
+   origins against `https://app.slack.com` and scans the parsed team records.
+   A second match for the selected origin stops capture before any team data
+   leaves the page. The host rechecks the returned URL and token format.
+
+   The helper queries cookies only for `/api/auth.test` on the selected
+   workspace. CDP filters by path, so both `/` and `/api/` cookies can match.
+   Exactly one `d` cookie must apply. Host-only cookies require an exact host
+   match. Domain cookies can also match a parent such as `enterprise.slack.com`
+   or `slack.com`. Duplicate candidates fail even when their values agree.
+   The helper decodes the value once and checks its syntax.
+
+   Cookies scoped to other methods such as `/api/users.info` are invisible
+   to this query. A unique match for `auth.test` does not guarantee that the
+   browser would send the same cookie for another method.
+
+These checks cannot establish whether a session is live, bind a shared cookie
+to a single workspace, or restrict browser traffic. Automatic login remains
+disabled in both the CLI and the library.
 
 ## Parsers
 
@@ -353,8 +365,8 @@ pieces:
   `trace`. The SDK adapter drops `@slack/web-api`'s debug output, which
   serialises full request bodies. Retained browser helpers log outcomes and typed
   failure reasons only (automatic login is disabled): `cdp` never logs command `params`/`result` or event
-  payloads, `browser-auth` logs "found / not found" and team IDs, never a
-  token, cookie or `postData`, and the launcher logs the start URL's origin
+  payloads or raw protocol errors, `browser-auth` logs outcomes without
+  workspace data, and the launcher logs the start URL's origin
   only. A corrupt `workspaces.json` is logged by its parse error, with quoted
   fragments (which can be file contents) replaced by `<redacted>`.
 - **Unhandled errors**: `src/index.ts` runs `program.parse()`, so a rejection

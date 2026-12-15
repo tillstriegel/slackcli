@@ -1,6 +1,6 @@
 name: PR must link an open issue
 
-# Every pull request must be traceable to an open issue, per the repository
+# Where Issues are enabled, each PR must link an open issue, per the repository
 # constitution in CLAUDE.md / CONTRIBUTING.md. The check fails unless the PR has
 # at least one linked issue that is OPEN and (when `REQUIRED_ISSUE_LABELS` is
 # set) carries the triage label that marks it ready to be worked on. Links are
@@ -59,7 +59,8 @@ jobs:
               const comments = await github.paginate(github.rest.issues.listComments, {
                 owner, repo, issue_number: number, per_page: 100,
               });
-              return comments.find((c) => (c.body || '').includes(MARK));
+              return comments.find((c) =>
+                c.user?.login === 'github-actions[bot]' && c.body?.startsWith(MARK));
             }
             // Fork PRs get a read-only token no matter what `permissions:` says,
             // so commenting can legitimately fail. Never let that mask the
@@ -95,6 +96,17 @@ jobs:
               core.info(`PR #${number} carries '${SKIP_LABEL}'; skipping the linked-issue check.`);
               await markResolved(`This PR carries \`${SKIP_LABEL}\`.`);
               return;
+            }
+
+            const { data: repository } = await github.rest.repos.get({ owner, repo });
+            if (repository.has_issues === false) {
+              const reason = 'GitHub Issues are disabled for this repository. Skipping the linked-issue check.';
+              core.info(reason);
+              await markResolved(reason);
+              return;
+            }
+            if (repository.has_issues !== true) {
+              throw new Error('Could not verify the repository has_issues setting.');
             }
 
             // closingIssuesReferences = issues linked via closing keywords or the
