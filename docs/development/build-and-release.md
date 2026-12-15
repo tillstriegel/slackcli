@@ -94,8 +94,10 @@ refuses to build if the pushed tag disagrees with it.
 **`test.yml`** — `bun test`, plus an integration job that builds the binary and
 smoke-tests it.
 
-Other policy workflows: `pr-linked-issue.yml` (a PR must link an open issue),
-`signed-commits.yml`, and `stale.yml`.
+`pr-linked-issue.yml` requires an open issue labelled `ready-for-pr`. It skips
+PRs labelled `no-issue-needed` or repositories where GitHub confirms that Issues
+are disabled. If the repository lookup fails or returns an unknown setting,
+the check fails. Other policy workflows are `signed-commits.yml` and `stale.yml`.
 
 ### SonarQube Cloud
 
