@@ -13,16 +13,27 @@
  */
 
 import { spawn, spawnSync, type ChildProcess } from 'node:child_process';
-import { chmod, lstat, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
-import { join, posix, win32 } from 'node:path';
+import { once } from 'node:events';
+import { access, chmod, lstat, mkdir, readdir, readFile, rm, stat, writeFile } from 'node:fs/promises';
+import { constants } from 'node:fs';
+import { dirname, isAbsolute, join, normalize, parse, posix, sep, win32 } from 'node:path';
 import { homedir } from 'node:os';
 import { getLogger } from '@logtape/logtape';
-import { errorMessageForLog, tildify } from './tildify.ts';
+import { tildify } from './tildify.ts';
+import { ensureConfigDir, lockProfile, type AuthLock, type ProfileLock } from './auth-lock.ts';
 
 const logger = getLogger(['slackcli', 'browser-launcher']);
 
+export class BrowserShutdownError extends Error {
+  constructor() {
+    super('Could not confirm browser shutdown. The profile remains locked. Check the browser before retrying.');
+  }
+}
+
 export type BrowserLaunchFailure =
   | 'browser_not_found'
+  | 'profile_busy'
+  | 'invalid_profile'
   | 'invalid_start_url'
   | 'launch_timeout'
   | 'browser_exited';
@@ -32,8 +43,11 @@ export type BrowserLaunchResult =
       ok: true;
       /** Loopback port serving the DevTools HTTP + WebSocket endpoints. */
       port: number;
+      lock: AuthLock;
       executable: string;
-      /** Terminate the browser. Idempotent; escalates to SIGKILL. */
+      /** Close the browser while retaining the lock for credential verification. */
+      closeBrowser: () => Promise<void>;
+      /** Close and release the profile. Idempotent. */
       stop: () => Promise<void>;
     }
   | { ok: false; reason: BrowserLaunchFailure; message: string };
@@ -42,6 +56,7 @@ export interface LaunchOptions {
   headless?: boolean;
   /** Initial URL, so a `page` target exists as soon as we attach. */
   startUrl?: string;
+  /** Test seam. Automatic login always uses the dedicated default. */
   profileDir?: string;
   /** Budget for the browser to write DevToolsActivePort. */
   launchTimeoutMs?: number;
@@ -102,19 +117,46 @@ const PATH_CANDIDATES: Record<string, string[]> = {
 
 const defaultFileExists = async (path: string): Promise<boolean> => {
   try {
-    await stat(path);
+    if (!(await stat(path)).isFile()) return false;
+    await access(path, constants.X_OK);
     return true;
   } catch {
     return false;
   }
 };
 
-/** Default profile location; `SLACKCLI_BROWSER_PROFILE` overrides. */
 export function defaultProfileDir(): string {
-  return (
-    process.env.SLACKCLI_BROWSER_PROFILE ||
-    join(homedir(), '.config', 'slackcli', 'browser-profile')
-  );
+  // Keep the raw home path until validation. join() would erase traversal.
+  return [homedir(), '.config', 'slackcli', 'browser-profile'].join(sep);
+}
+
+async function statIfPresent(path: string) {
+  try {
+    return await lstat(path);
+  } catch (error: any) {
+    if (error.code === 'ENOENT') return null;
+    throw error;
+  }
+}
+
+// Inspect every existing component without following links. Use the same
+// normalized absolute path for ownership, the browser argument and deletion.
+async function validatedProfilePath(raw: string): Promise<string | null> {
+  if (!isAbsolute(raw) || raw.split(sep).includes('..')) return null;
+  if (process.platform === 'win32' && (!/^[a-z]:\\/i.test(raw) || raw.includes('/'))) return null;
+  const path = normalize(raw);
+  const { root } = parse(path);
+  if (path === root) return null;
+  const target = path.endsWith(sep) ? path.slice(0, -1) : path;
+  let current = root;
+  for (const part of target.slice(root.length).split(sep)) {
+    current = join(current, part);
+    const dir = await statIfPresent(current);
+    if (!dir) break;
+    if (!dir.isDirectory()) return null;
+    if (current === target && process.getuid && dir.uid !== process.getuid()) return null;
+  }
+  return target;
 }
 
 /**
@@ -127,13 +169,17 @@ export async function findBrowser(
   fileExists: (path: string) => Promise<boolean> = defaultFileExists,
   platform: string = process.platform
 ): Promise<string | null> {
+  const platformPath = platform === 'win32' ? win32 : posix;
+  const absolute = (path: string) => platform === 'win32'
+    ? /^[a-z]:[\\/]/i.test(path)
+    : posix.isAbsolute(path);
   const override = process.env.SLACKCLI_BROWSER;
-  if (override) {
-    return (await fileExists(override)) ? override : null;
+  if (override !== undefined) {
+    return absolute(override) && await fileExists(override) ? override : null;
   }
 
   for (const candidate of BROWSER_PATHS[platform] ?? []) {
-    if (await fileExists(candidate)) return candidate;
+    if (absolute(candidate) && await fileExists(candidate)) return candidate;
   }
 
   // PATH scan covers installs outside the standard prefixes (Nix, Flatpak
@@ -146,8 +192,7 @@ export async function findBrowser(
   // `platform` says 'linux' or 'freebsd' (as the tests do). CI runs on
   // Linux, where the host-OS behavior happens to match posix, so this bug
   // was invisible there and only surfaces on an actual Windows machine.
-  const platformPath = platform === 'win32' ? win32 : posix;
-  const pathDirs = (process.env.PATH ?? '').split(platformPath.delimiter).filter(Boolean);
+  const pathDirs = (process.env.PATH ?? '').split(platformPath.delimiter).filter(absolute);
   const names = PATH_CANDIDATES[platform] ?? PATH_CANDIDATES.default;
   for (const name of names) {
     for (const dir of pathDirs) {
@@ -165,8 +210,8 @@ async function readDevToolsPort(profileDir: string): Promise<number | null> {
     const contents = await readFile(join(profileDir, 'DevToolsActivePort'), 'utf-8');
     const firstLine = contents.split('\n')[0]?.trim();
     if (!firstLine) return null;
-    const port = Number.parseInt(firstLine, 10);
-    return Number.isInteger(port) && port > 0 ? port : null;
+    const port = Number(firstLine);
+    return Number.isInteger(port) && port > 0 && port <= 65535 ? port : null;
   } catch {
     return null;
   }
@@ -175,46 +220,26 @@ async function readDevToolsPort(profileDir: string): Promise<number | null> {
 const sleep = (ms: number): Promise<void> => new Promise((r) => setTimeout(r, ms));
 
 /**
- * Escape a string for use in a POSIX extended regular expression (ERE).
- *
- * `pkill -f` treats its pattern as an ERE, so a custom SLACKCLI_BROWSER_PROFILE
- * containing `.`, `+`, etc. would otherwise widen the match.
- */
-export function escapeEre(value: string): string {
-  return value.replace(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`);
-}
-
-/**
- * Kill helper processes still bound to this profile.
- *
- * Every Chrome helper carries `--user-data-dir=<profileDir>` on its command
- * line, and that path is ours alone, so the match hits exactly this browser's
- * residue and nothing the user is running. Synchronous because it must also
- * work from an exit handler, where nothing can be awaited.
- *
- * Note the pattern drops the flag's leading `--`: pkill reads a pattern
- * starting with a dash as an option and aborts outright ("illegal option -- -",
- * exit 2) without killing anything.
- */
-export function sweepProfileHelpers(profileDir: string): void {
-  if (process.platform === 'win32') return;
-  try {
-    spawnSync('pkill', ['-9', '-f', `user-data-dir=${escapeEre(profileDir)}`], {
-      stdio: 'ignore',
-    });
-  } catch {
-    // Best effort; the browser's own shutdown is the primary path.
-  }
-}
-
-/**
  * Discard a profile written in a format this build can no longer read.
  *
  * Only ever touches a directory carrying our own sentinel, so the same
  * ownership rule that guards `clearBrowserProfile` applies here — a profile
  * directory we did not create is left alone even if it looks stale.
  */
-export async function resetProfileIfStale(profileDir: string): Promise<boolean> {
+export async function resetProfileIfStale(raw: string): Promise<boolean> {
+  const target = await validatedProfilePath(raw);
+  if (!target || !await statIfPresent(target)) return false;
+  const lock = lockProfile(target);
+  if (!lock) return false;
+  try {
+    lock.beginWrite();
+    return await resetOwnedProfile(target);
+  } finally {
+    lock.release();
+  }
+}
+
+async function resetOwnedProfile(profileDir: string): Promise<boolean> {
   if (!(await isOwnedProfile(profileDir))) return false;
   let sentinel: string;
   try {
@@ -254,49 +279,67 @@ export function hasExited(child: Pick<ChildProcess, 'exitCode' | 'signalCode'>):
   return child.exitCode !== null || child.signalCode !== null;
 }
 
-/** Seams for `signalBrowserTree()`; tests replace them. */
-export interface SignalTreeDeps {
-  platform?: NodeJS.Platform;
-  spawnProcess?: (command: string, args: string[]) => unknown;
-  sweep?: (profileDir: string) => void;
+// On macOS detached:true creates a new session and can break Chrome's
+// Keychain access. Bun's spawn cannot request just setpgid. The system Perl
+// helper creates and checks a private group in the same session, then execs
+// the browser in place. Never fall back to an ungrouped browser or a shell.
+function spawnBrowser(executable: string, args: string[]): ChildProcess {
+  if (process.platform !== 'darwin') {
+    return spawn(executable, args, { stdio: 'ignore', detached: process.platform !== 'win32' });
+  }
+  const env = { ...process.env };
+  for (const key of Object.keys(env)) {
+    if (key.startsWith('PERL')) delete env[key];
+  }
+  const launch = 'setpgrp(0,0) && getpgrp(0)==$$ or exit 125; exec {$ARGV[0]} @ARGV or exit 126';
+  return spawn('/usr/bin/perl', ['-fe', launch, '--', executable, ...args], {
+    stdio: 'ignore', detached: false, env,
+  });
 }
 
-/**
- * Signal the browser's whole process group.
- *
- * Falls back to the bare child if the group signal fails (no group leader,
- * or the process is already gone). Windows has no process groups, so the
- * tree is torn down with taskkill /T. Exported for tests.
- */
-export function signalBrowserTree(
-  child: Pick<ChildProcess, 'pid' | 'kill'>,
-  profileDir: string,
-  signal: NodeJS.Signals,
-  deps: SignalTreeDeps = {}
-): void {
-  const pid = child.pid;
-  if (pid === undefined) return;
-  if ((deps.platform ?? process.platform) === 'win32') {
-    const spawnProcess =
-      deps.spawnProcess ?? ((command: string, args: string[]) => spawn(command, args, { stdio: 'ignore' }));
-    try {
-      spawnProcess('taskkill', ['/pid', String(pid), '/T', '/F']);
-    } catch {
-      // Nothing further to try.
-    }
-    return;
-  }
+function posixGroupGone(pid: number | undefined): boolean {
+  if (!pid || pid <= 1) return false;
   try {
-    child.kill(signal);
-  } catch {
-    // Already gone.
+    process.kill(-pid, 0);
+    return false;
+  } catch (error: any) {
+    return error.code === 'ESRCH';
   }
-  // Chrome's renderer and GPU helpers outlive a signalled parent and get
-  // reparented to init. Every one of them carries our --user-data-dir on its
-  // command line, and that path is unique to this profile, so matching on it
-  // reaps exactly our tree and nothing else — no process group required, so
-  // the browser keeps its keyring access.
-  if (signal === 'SIGKILL') (deps.sweep ?? sweepProfileHelpers)(profileDir);
+}
+
+// POSIX launches have their own process group. Its ID is the spawned
+// child's PID, even after the leader exits. Never search process arguments.
+export function signalBrowserTree(
+  child: Pick<ChildProcess, 'pid' | 'kill' | 'exitCode' | 'signalCode'>,
+  signal: NodeJS.Signals,
+  platform = process.platform,
+  killGroup: (pid: number, signal: NodeJS.Signals) => void = process.kill,
+  taskkill: (pid: number) => { status: number | null; error?: Error; signal?: string | null } =
+    (pid) => spawnSync('taskkill', ['/pid', String(pid), '/T', '/F'], { stdio: 'ignore' })
+): boolean {
+  if (!child.pid || child.pid <= 1) return false;
+  if (platform === 'win32') {
+    if (hasExited(child)) return false;
+    try {
+      const result = taskkill(child.pid);
+      return result.status === 0 && !result.error && !result.signal;
+    } catch {
+      return false;
+    }
+  }
+  if (signal === 'SIGKILL') {
+    try {
+      killGroup(-child.pid, signal);
+      return true;
+    } catch (error: any) {
+      // The leader may still be starting its group. Target only that child
+      // as a fallback, and retain the lock on any error except a missing group.
+      if (!hasExited(child)) child.kill(signal);
+      return error.code === 'ESRCH';
+    }
+  }
+  if (!hasExited(child)) child.kill(signal);
+  return true;
 }
 
 /**
@@ -327,7 +370,7 @@ export function buildLaunchArgs(
     return {
       ok: false,
       reason: 'invalid_start_url',
-      message: `Refusing to open an unsupported URL: ${options.startUrl}`,
+      message: 'Refusing to open an unsupported URL.',
     };
   }
   args.push(options.startUrl);
@@ -365,11 +408,35 @@ function launchLogFields(
 export async function launchBrowser(
   options: LaunchOptions = {}
 ): Promise<BrowserLaunchResult> {
+  if (process.env.SLACKCLI_BROWSER_PROFILE) {
+    return { ok: false, reason: 'invalid_profile', message: 'Unset SLACKCLI_BROWSER_PROFILE. Only the dedicated default profile is supported.' };
+  }
+  const profileDir = await validatedProfilePath(options.profileDir ?? defaultProfileDir());
+  if (!profileDir) {
+    return { ok: false, reason: 'invalid_profile', message: 'Use a real profile path without symlinks or traversal.' };
+  }
+  if (!options.profileDir) await ensureConfigDir();
+  const lock = lockProfile(profileDir);
+  if (!lock) {
+    return { ok: false, reason: 'profile_busy', message: 'The browser profile is locked. Close any other automatic login first.' };
+  }
+  try {
+    const result = await launchLockedBrowser(options, profileDir, lock);
+    if (!result.ok) lock.release();
+    return result;
+  } catch (error) {
+    lock.release();
+    throw error;
+  }
+}
+
+async function launchLockedBrowser(
+  options: LaunchOptions, profileDir: string, lock: ProfileLock
+): Promise<BrowserLaunchResult> {
   const fileExists = options.fileExists ?? defaultFileExists;
-  const profileDir = options.profileDir ?? defaultProfileDir();
   const launchTimeoutMs = options.launchTimeoutMs ?? 30_000;
   const home = homedir();
-  const browserSource = process.env.SLACKCLI_BROWSER ? 'SLACKCLI_BROWSER' : 'auto-detect';
+  const browserSource = process.env.SLACKCLI_BROWSER !== undefined ? 'SLACKCLI_BROWSER' : 'auto-detect';
 
   const executable = await findBrowser(fileExists);
   if (!executable) {
@@ -383,7 +450,7 @@ export async function launchBrowser(
       reason: 'browser_not_found',
       message:
         'No Chrome, Edge, Chromium, or Brave installation found.\n' +
-        '   Install one, or point SLACKCLI_BROWSER at the executable.',
+        '   Install one, or set SLACKCLI_BROWSER to the absolute path of a trusted executable.',
     };
   }
 
@@ -392,36 +459,31 @@ export async function launchBrowser(
     source: browserSource,
   });
 
-  if (await resetProfileIfStale(profileDir)) {
+  lock.beginWrite();
+  if (await resetOwnedProfile(profileDir)) {
     logger.info('Discarded a browser profile in an outdated format', {
       profile_dir: tildify(profileDir, home),
     });
   }
 
-  // Claim the directory before using it. The sentinel is what later authorises
-  // `auth logout` to delete this tree, so it may only ever be written to a
-  // directory slackcli created or already owns — never stamped onto whatever
-  // SLACKCLI_BROWSER_PROFILE happens to point at. Without this rule, pointing
-  // the documented override at an existing browser profile (the natural way to
-  // try to reuse a session) and then running `logout` recursively deletes it
-  // and reports success.
   const claim = await claimProfileDir(profileDir);
   if (!claim.ok) {
     logger.warn('Refusing a browser profile slackcli does not own: {profile_dir}', {
       profile_dir: tildify(profileDir, home),
-      reason: 'browser_not_found',
+      reason: 'invalid_profile',
     });
-    return { ok: false, reason: 'browser_not_found', message: claim.message };
+    return { ok: false, reason: 'invalid_profile', message: claim.message };
   }
   logger.info('Browser profile {profile_state}: {profile_dir}', {
     profile_dir: tildify(profileDir, home),
     profile_state: claim.created ? 'created' : 'reused',
-    source: profileSource(options.profileDir),
+    source: options.profileDir ? 'option' : 'default',
   });
 
   // A port file left by a previous run would otherwise be read as this run's
   // port, pointing the session at a browser that is already gone.
-  await rm(join(profileDir, 'DevToolsActivePort'), { force: true }).catch(() => {});
+  await rm(join(profileDir, 'DevToolsActivePort'), { force: true });
+  lock.finishProfileWrite();
 
   const built = buildLaunchArgs(profileDir, options);
   if (!built.ok) return built;
@@ -431,110 +493,86 @@ export async function launchBrowser(
 
   let child: ChildProcess;
   try {
-    // Deliberately NOT detached. Detaching makes the browser a process-group
-    // leader, which is a tidy way to signal the whole tree — but on macOS it
-    // also severs the process from the login session's keyring, and Chrome
-    // then interrupts the user with "Keychain cannot be found to store
-    // Chrome" (observed 2026-08-01). Suppressing that with
-    // `--use-mock-keychain` trades one bug for a worse one: Chrome derives a
-    // fresh cookie-encryption key per launch, so the saved session stops
-    // surviving a restart and silent re-login — the point of the persistent
-    // profile — breaks. Helpers are reaped by profile match instead; see
-    // `killProfileProcesses`.
-    child = spawn(executable, args, { stdio: 'ignore', detached: false });
-  } catch (err: any) {
-    logger.warn('Browser failed to start: {error}', {
-      error: errorMessageForLog(err),
+    child = spawnBrowser(executable, args);
+    // A missing executable can return a ChildProcess without a PID and
+    // emit an asynchronous error. Wait for that result before tracking a tree.
+    if (!child.pid) await once(child, 'spawn');
+  } catch {
+    logger.warn('Browser failed to start', {
       reason: 'browser_not_found',
     });
     return {
       ok: false,
       reason: 'browser_not_found',
-      message: `Failed to start ${executable}: ${err?.message ?? 'unknown error'}`,
+      message: process.platform === 'darwin'
+        ? 'Cannot start the browser with the macOS process group helper /usr/bin/perl.'
+        : 'Failed to start the browser.',
     };
   }
 
-  // Registered here, immediately after spawn — NOT once CDP is attached.
-  // Everything between spawn and attach (the DevToolsActivePort wait, target
-  // lookup, WebSocket connect) is seconds of real time, and it is exactly when
-  // a user hits Ctrl-C because nothing appears to be happening. Without this,
-  // that interrupt strands a signed-in browser holding an open, unauthenticated
-  // DevTools port indefinitely.
-  const signalTree = (signal: NodeJS.Signals): void => signalBrowserTree(child, profileDir, signal);
-
-  const reap = (): void => signalTree('SIGKILL');
-
-  // SIGHUP matters as much as SIGINT here: closing a terminal tab or dropping
-  // an SSH session sends it, and an unhandled SIGHUP would leave a signed-in
-  // browser running with an open DevTools port.
-  const FATAL_SIGNALS: NodeJS.Signals[] = ['SIGINT', 'SIGTERM', 'SIGHUP', 'SIGQUIT'];
-
-  // Installing a listener replaces Node's default disposition, so the process
-  // would otherwise survive the first Ctrl-C and need a second. Reap, restore
-  // the default, then re-raise so the shell sees the conventional 128+signal
-  // exit rather than a silently swallowed interrupt.
-  const onFatalSignal = (signal: NodeJS.Signals): void => {
-    reap();
-    for (const s of FATAL_SIGNALS) process.off(s, onFatalSignal);
-    process.kill(process.pid, signal);
-  };
-  for (const s of FATAL_SIGNALS) process.once(s, onFatalSignal);
-  process.once('exit', reap);
-
-  const unregisterReap = (): void => {
-    for (const s of FATAL_SIGNALS) process.off(s, onFatalSignal);
-    process.off('exit', reap);
-  };
-
   let exitedEarly = false;
+  let windowsTreeStopped: boolean | undefined;
+  let signalFailed = false;
+  const reap = (): void => {
+    if (process.platform === 'win32') {
+      // taskkill /T needs a live leader. Never retry against a possibly reused PID.
+      windowsTreeStopped ??= !exitedEarly && signalBrowserTree(child, 'SIGKILL');
+      return;
+    }
+    if (!signalBrowserTree(child, 'SIGKILL')) signalFailed = true;
+  };
+
   child.on('exit', () => {
     exitedEarly = true;
   });
-  // Without a listener, a spawn error (ENOENT on a stale path) is an
-  // unhandled 'error' event and takes the whole CLI down.
+  // A later process error does not prove that the browser exited.
   child.on('error', () => {
-    exitedEarly = true;
+    logger.warn('Browser process error', { pid: child.pid });
   });
 
-  const stop = async (): Promise<void> => {
-    unregisterReap();
-    if (hasExited(child)) {
-      // The parent is gone but helpers may not be; sweep the group regardless.
-      signalTree('SIGKILL');
-      return;
+  async function shutdown(): Promise<void> {
+    if (process.platform !== 'win32' && !exitedEarly) {
+      // Give the POSIX parent time to flush the profile before stopping helpers.
+      signalBrowserTree(child, 'SIGTERM');
+      for (let i = 0; i < 30 && !exitedEarly; i++) await sleep(100);
     }
-
-    // SIGTERM first so the browser flushes its profile — the session cookies
-    // and localConfig_v2 we depend on next run live there.
-    signalTree('SIGTERM');
+    reap();
+    if (signalFailed || windowsTreeStopped === false) throw new BrowserShutdownError();
     for (let i = 0; i < 30; i++) {
-      if (hasExited(child)) break;
+      if (exitedEarly && (windowsTreeStopped ?? posixGroupGone(child.pid))) {
+        lock.browserClosed();
+        return;
+      }
       await sleep(100);
     }
-    signalTree('SIGKILL');
+    throw new BrowserShutdownError();
+  }
 
-    // Chrome leaves a `--type=utility` helper behind even after closing itself
-    // cleanly, so one targeted sweep clears the residue. Order matters: this
-    // runs only AFTER the browser has shut down and released its profile
-    // locks. Sweeping *instead of* a clean shutdown leaves the profile in a
-    // state Chrome refuses to reopen (exit 13, "profile in use"), which broke
-    // login entirely when it was tried the other way round.
-    await sleep(300);
-    sweepProfileHelpers(profileDir);
-  };
+  let stopping: Promise<void> | undefined;
+  const closeBrowser = () => stopping ??= shutdown().catch(() => {
+    child.unref?.();
+    lock.abandon();
+    throw new BrowserShutdownError();
+  });
+  const stop = () => closeBrowser().then(lock.release);
+  lock.browserStarted(reap, stop);
 
   const launchedAt = Date.now();
   const deadline = launchedAt + launchTimeoutMs;
   while (Date.now() < deadline) {
     const port = await readDevToolsPort(profileDir);
-    if (port !== null) {
+    if (port !== null && !exitedEarly) {
       logger.info('DevTools port {port} discovered in {duration_ms} ms', {
         port,
         duration_ms: Date.now() - launchedAt,
       });
-      return { ok: true, port, executable, stop };
+      return { ok: true, port, executable, closeBrowser, stop, lock };
     }
     if (exitedEarly) {
+      await stop();
+      if (process.platform === 'darwin' && (child.exitCode === 125 || child.exitCode === 126 || !child.pid)) {
+        return { ok: false, reason: 'browser_exited', message: 'Cannot start a private browser process group with /usr/bin/perl on macOS.' };
+      }
       logger.warn('Browser exited before exposing a DevTools port', {
         exit_code: child.exitCode,
         signal: child.signalCode,
@@ -567,12 +605,6 @@ export async function launchBrowser(
   };
 }
 
-/**
- * Marker written when slackcli creates a profile directory. Its presence is
- * what makes deletion safe: without it, `clearBrowserProfile` has no way to
- * tell its own scratch profile from a directory the user pointed
- * `SLACKCLI_BROWSER_PROFILE` at.
- */
 const PROFILE_SENTINEL = '.slackcli-browser-profile';
 
 /**
@@ -592,49 +624,57 @@ export const PROFILE_FORMAT = 'v3';
 
 export type ClearProfileResult =
   | { cleared: true }
-  | { cleared: false; reason: 'absent' | 'not_ours'; path: string };
+  | { cleared: false; reason: 'absent' | 'not_ours' | 'busy'; path: string };
 
-/**
- * Delete the browser profile, but only one slackcli created.
- *
- * The profile holds a signed-in Slack session — a longer-lived credential than
- * `workspaces.json`, since `login-auto` re-mints working tokens from it with no
- * interaction. `auth logout` therefore has to clear it, or it reports a logout
- * it did not perform.
- *
- * The sentinel check is the whole safety story. `SLACKCLI_BROWSER_PROFILE` is
- * user input, and this is a recursive delete: pointed at a real browser profile
- * or a home directory, an unguarded `rm` destroys it and still exits 0. Refusing
- * anything we did not create keeps the logout guarantee without ever deleting
- * something we do not own.
- */
-export async function clearBrowserProfile(
-  profileDir?: string
-): Promise<ClearProfileResult> {
-  const target = profileDir ?? defaultProfileDir();
+export async function clearBrowserProfile(raw = defaultProfileDir()): Promise<ClearProfileResult> {
+  const target = await validatedProfilePath(raw);
+  if (!target) return { cleared: false, reason: 'not_ours', path: raw };
+  const parent = await statIfPresent(dirname(target));
+  if (!parent) return { cleared: false, reason: 'absent', path: target };
+  const lock = lockProfile(target);
+  if (!lock) return { cleared: false, reason: 'busy', path: target };
+  try {
+    lock.beginWrite();
+    return await clearOwnedProfile(target);
+  } finally {
+    lock.release();
+  }
+}
 
-  if (!(await isOwnedProfile(target))) {
-    // `absent` and `not_ours` read the same to a caller that only needs to know
-    // nothing was deleted, but they lead to different advice.
-    const exists = await lstat(target).then(
-      () => true,
-      () => false
-    );
+async function clearOwnedProfile(target: string): Promise<ClearProfileResult> {
+  if (!await isOwnedProfile(target)) {
+    const exists = await statIfPresent(target);
     return { cleared: false, reason: exists ? 'not_ours' : 'absent', path: target };
   }
-
   await rm(target, { recursive: true, force: true });
   return { cleared: true };
 }
 
-/**
- * Take ownership of the profile directory, or refuse to use it.
- *
- * Creating it ourselves, or finding our own sentinel already there, both count
- * as ownership. An existing directory with other content and no sentinel is
- * somebody else's — most likely a real browser profile the user pointed
- * SLACKCLI_BROWSER_PROFILE at — so we neither stamp it nor touch it.
- */
+// All workspace mutations share the sibling lock even when the profile is absent.
+// Never drop the lock between profile removal and the final credential write.
+export async function withAuthLock<T>(action: (lock: AuthLock) => Promise<T>, options: { clearProfile?: boolean } = {}): Promise<T> {
+  const profile = defaultProfileDir();
+  if (options.clearProfile && !await validatedProfilePath(profile)) {
+    throw new Error('Cannot safely clear the browser profile. Check its path before retrying logout.');
+  }
+  await ensureConfigDir();
+  const lock = lockProfile(profile);
+  if (!lock) throw new Error('The browser profile is locked. Wait for the other workspace operation to finish and retry.');
+  try {
+    if (options.clearProfile) {
+      lock.beginWrite();
+      const target = await validatedProfilePath(profile);
+      const result = target && await clearOwnedProfile(target);
+      if (!result || (!result.cleared && result.reason !== 'absent')) {
+        throw new Error('Cannot safely clear the browser profile. Check its path and ownership before retrying logout.');
+      }
+    }
+    return await action(lock);
+  } finally {
+    lock.release();
+  }
+}
+
 async function claimProfileDir(
   profileDir: string
 ): Promise<{ ok: true; created: boolean } | { ok: false; message: string }> {
@@ -642,38 +682,28 @@ async function claimProfileDir(
     // mkdir's mode only applies on creation, so an existing profile (restored
     // from backup, or made by an older build) could hold a live cookie store
     // with looser bits.
-    await chmod(profileDir, 0o700).catch(() => {});
-    await stampSentinel(profileDir);
+    await chmod(profileDir, 0o700);
     return { ok: true, created: false };
   }
 
   let existing: string[] | null = null;
   try {
     existing = await readdir(profileDir);
-  } catch {
-    existing = null; // does not exist yet
+  } catch (error: any) {
+    if (error.code !== 'ENOENT') throw error;
   }
 
   if (existing !== null && existing.length > 0) {
     return {
       ok: false,
-      message:
-        `${profileDir} already contains data and was not created by slackcli.\n` +
-        '   Refusing to use it as a browser profile. Point SLACKCLI_BROWSER_PROFILE\n' +
-        '   at a new or empty directory, or unset it to use the default.',
+      message: 'Refusing a nonempty browser directory that SlackCLI does not own.',
     };
   }
 
   await mkdir(profileDir, { recursive: true, mode: 0o700 });
-  await chmod(profileDir, 0o700).catch(() => {});
+  await chmod(profileDir, 0o700);
   await stampSentinel(profileDir);
   return { ok: true, created: true };
-}
-
-/** Where the profile path came from, for the log. */
-function profileSource(explicit: string | undefined): string {
-  if (explicit) return 'option';
-  return process.env.SLACKCLI_BROWSER_PROFILE ? 'SLACKCLI_BROWSER_PROFILE' : 'default';
 }
 
 /** Record ownership and the profile format this build writes. */
@@ -681,8 +711,8 @@ async function stampSentinel(profileDir: string): Promise<void> {
   await writeFile(
     join(profileDir, PROFILE_SENTINEL),
     `slackcli browser profile\n${PROFILE_FORMAT}\n`,
-    { mode: 0o600 }
-  ).catch(() => {});
+    { mode: 0o600, flag: 'wx' }
+  );
 }
 
 /**
@@ -700,7 +730,9 @@ async function isOwnedProfile(target: string): Promise<boolean> {
     const dir = await lstat(target);
     if (!dir.isDirectory()) return false;
     const sentinel = await lstat(join(target, PROFILE_SENTINEL));
-    return sentinel.isFile();
+    if (!sentinel.isFile() || sentinel.nlink !== 1) return false;
+    const marker = await readFile(join(target, PROFILE_SENTINEL), 'utf8');
+    return marker.startsWith('slackcli browser profile\n');
   } catch {
     return false;
   }
@@ -714,7 +746,11 @@ async function isOwnedProfile(target: string): Promise<boolean> {
  */
 export async function findPageTarget(port: number): Promise<string | null> {
   try {
-    const response = await fetch(`http://127.0.0.1:${port}/json/list`);
+    const response = await fetch(`http://127.0.0.1:${port}/json/list`, {
+      verbose: false,
+      redirect: 'manual',
+      signal: AbortSignal.timeout(1_000),
+    });
     if (!response.ok) {
       logger.warn('DevTools /json/list returned HTTP {http_status}', { port, http_status: response.status });
       return null;
@@ -729,9 +765,12 @@ export async function findPageTarget(port: number): Promise<string | null> {
       targets: targets.length,
       page: page ? 'found' : 'missing',
     });
-    return page?.webSocketDebuggerUrl ?? null;
-  } catch (err: any) {
-    logger.warn('DevTools /json/list failed: {error}', { port, error: errorMessageForLog(err) });
+    const url = page?.webSocketDebuggerUrl;
+    const prefix = `ws://127.0.0.1:${port}/devtools/page/`;
+    if (typeof url !== 'string' || !url.startsWith(prefix) || !/^[a-zA-Z0-9_-]+$/.test(url.slice(prefix.length))) return null;
+    return url;
+  } catch {
+    logger.warn('DevTools /json/list failed', { port });
     return null;
   }
 }

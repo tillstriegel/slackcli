@@ -69,12 +69,47 @@ Browser-only features include drafts and arbitrary thread-reply lookup.
 Standard tokens keep their normal read, search and message behavior, subject
 to Slack scopes and token-type restrictions.
 
-## Disabled automatic login
+## 4. Automatic browser login
 
-`auth login-auto` gives a clear error before any browser launch, capture,
-profile creation or network. Its old options cannot enable it. A regular
-browser can contact third parties during startup or SSO, so this fork does
-not automate that path.
+```bash
+slackcli auth login-auto --workspace-url https://yourteam.slack.com
+```
+
+Sign in to that workspace in the window SlackCLI opens. SlackCLI monitors
+one tab. If SSO finishes in a popup or another tab, you may need to open
+`https://app.slack.com/client` in the original tab and select your workspace.
+SlackCLI closes the window, checks the session with Slack and saves just the
+selected identity. Slack must confirm the selected workspace URL. Other
+workspaces in the same client are ignored. Duplicate matches or multiple applicable session
+cookies stop login. Automatic login requires one unpartitioned `d` cookie
+for the whole `.slack.com` domain and path `/`. Session cookies are accepted.
+An expired persistent cookie does not end the wait for sign-in.
+
+- Supply exactly one workspace origin. Use `https://yourteam.slack.com` or
+  `https://yourteam.enterprise.slack.com`. Shared hosts such as
+  `app.slack.com` and channel links are refused.
+- Use `--timeout 600` to allow ten minutes for sign-in. The default is 300 seconds.
+  The accepted range is 1 to 2,147,483 whole seconds.
+- Use `--headless` only when the dedicated profile already has a working session.
+  If it expires, run the command again with a visible window.
+- SlackCLI looks for Chrome, Edge, Chromium or Brave. Set `SLACKCLI_BROWSER`
+  only to the absolute path of a trusted executable. An invalid override
+  stops login. On macOS, automatic login requires the system `/usr/bin/perl`
+  to isolate browser processes within your login session.
+  Automatic login uses only
+  `~/.config/slackcli/browser-profile/`. Unset `SLACKCLI_BROWSER_PROFILE`.
+  Run one automatic login at a time. The profile path cannot contain symlinks
+  or parent directory references.
+- Automatic login supports file storage only. Unset HTTP, HTTPS and ALL proxy
+  environment variables, including lowercase variants.
+- Unset `BUN_CONFIG_VERBOSE_FETCH` before signing in or making Slack requests.
+  Bun's request diagnostics can expose credentials on standard error.
+
+The browser may contact its vendor. Slack and your SSO provider may exchange
+sign-in data. SlackCLI cannot restrict all browser traffic. The local DevTools
+port is unauthenticated. While the browser is open, other processes on the
+machine, including those running as your user, could access the session.
+Use a trusted machine. See the [privacy policy](../../PRIVACY.md).
 
 ## Where credentials are stored
 
@@ -86,8 +121,13 @@ slackcli auth logout
 ```
 
 Profiles and default selection are preserved. `--profile <name>` works with
-both stdin login paths. Logout can clean an inherited SlackCLI browser
-profile; `--keep-browser-session` leaves it alone.
+both stdin login paths. Logout clears the dedicated SlackCLI browser
+profile by default. Use `--keep-browser-session` to retain it. If an earlier
+build used a custom directory, clear that session separately. Logout never
+deletes a custom directory. All logins, both logout modes, `set-default`,
+`remove` and `migrate-secrets` share a lock until the changes are complete.
+If another operation holds the lock, retry when it finishes. Normal logout
+also checks profile ownership before removing credentials.
 
 Credentials are stored locally as plaintext in `workspaces.json`, with POSIX
 file mode 0600 in a 0700 credential directory. Existing modes are repaired.

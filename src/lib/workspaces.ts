@@ -1,5 +1,7 @@
+import { CONFIG_DIR, ensureConfigDir, type AuthLock } from './auth-lock.ts';
+import { withAuthLock } from './browser-launcher.ts';
 import { canonicalWorkspaceOrigin } from './slack-url-policy.ts';
-import { mkdir, open, lstat, chmod } from 'node:fs/promises';
+import { open, lstat } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import { join } from 'node:path';
 import { homedir } from 'node:os';
@@ -21,26 +23,7 @@ import { warning } from './formatter.ts';
 
 const logger = getLogger(['slackcli', 'workspaces']);
 
-const CONFIG_DIR = join(homedir(), '.config', 'slackcli');
 const WORKSPACES_FILE = join(CONFIG_DIR, 'workspaces.json');
-
-// Refuse symlinked config paths rather than write credentials through them.
-async function ensureConfigDir(): Promise<void> {
-  const parent = join(homedir(), '.config');
-  await mkdir(parent, { recursive: true, mode: 0o700 });
-  if (!(await lstat(parent)).isDirectory()) throw new Error('Config parent must be a real directory');
-  await mkdir(CONFIG_DIR, { recursive: true, mode: 0o700 });
-  const directory = await lstat(CONFIG_DIR);
-  if (!directory.isDirectory() || (process.getuid && directory.uid !== process.getuid())) {
-    throw new Error('Config path must be an owner-controlled real directory');
-  }
-  if (process.platform === 'win32') { await chmod(CONFIG_DIR, 0o700); return; }
-  const handle = await open(CONFIG_DIR, constants.O_RDONLY | constants.O_NOFOLLOW);
-  try {
-    if (!(await handle.stat()).isDirectory()) throw new Error('Config path must be a real directory');
-    await handle.chmod(0o700);
-  } finally { await handle.close(); }
-}
 
 async function openPrivateFile(path: string, flags: number) {
   const existing = await lstat(path).catch((err) => { if (err.code === 'ENOENT') return null; throw err; });
@@ -103,7 +86,7 @@ export function describeLoadError(error: unknown, home: string = homedir()): str
 }
 
 // Save workspaces data
-export async function saveWorkspaces(data: WorkspacesData): Promise<void> {
+async function saveWorkspaces(data: WorkspacesData): Promise<void> {
   await ensureConfigDir();
   const handle = await openPrivateFile(WORKSPACES_FILE, constants.O_RDWR | constants.O_CREAT);
   try {
@@ -386,10 +369,12 @@ export async function dropAllWorkspaces(
 
 // Add or update a workspace. Returns the profile key it was stored under.
 export async function addWorkspace(
+  lock: AuthLock,
   config: WorkspaceConfig,
   profile?: string,
   backend: SecretBackend = 'file',
 ): Promise<string> {
+  lock.beginWrite();
   const data = await loadWorkspaces();
   const key = await putWorkspace(data, secretStoreFor(data), config, profile, backend);
   await saveWorkspaces(data);
@@ -567,53 +552,60 @@ export async function migrateOneWorkspace(
 }
 
 // IO wrapper: migrate one profile (or, with no identifier, every profile) to
-// `target`. Continues past a single profile's failure (like
-// authenticateAuto's partial-success handling) so one bad profile does not
-// block migrating the rest; failures are returned, not thrown.
+// `target`. Return failures and continue migrating the remaining profiles.
 export async function migrateSecrets(
   target: SecretBackend,
   identifier?: string,
 ): Promise<{ results: MigrationResult[]; failed: Array<{ key: string; error: string }> }> {
   if (target === 'keychain') throw new Error('Keychain migration is disabled in this privacy fork');
-  const data = await loadWorkspaces();
-  const keys = identifier
-    ? [resolveWorkspace(data, identifier)?.key ?? identifier]
-    : Object.keys(data.workspaces);
+  return withAuthLock(async lock => {
+    lock.beginWrite();
+    const data = await loadWorkspaces();
+    const keys = identifier
+      ? [resolveWorkspace(data, identifier)?.key ?? identifier]
+      : Object.keys(data.workspaces);
 
-  const results: MigrationResult[] = [];
-  const failed: Array<{ key: string; error: string }> = [];
+    const results: MigrationResult[] = [];
+    const failed: Array<{ key: string; error: string }> = [];
 
-  for (const key of keys) {
-    const backends = secretBackendsFor(data);
-    try {
-      results.push(await migrateOneWorkspace(data, backends, key, target, saveWorkspaces));
-    } catch (err: any) {
-      failed.push({ key, error: err?.message ?? 'Unknown error' });
+    for (const key of keys) {
+      const backends = secretBackendsFor(data);
+      try {
+        results.push(await migrateOneWorkspace(data, backends, key, target, saveWorkspaces));
+      } catch (err: any) {
+        failed.push({ key, error: err?.message ?? 'Unknown error' });
+      }
     }
-  }
 
-  return { results, failed };
+    return { results, failed };
+  });
 }
 
 // Remove a workspace by profile key, workspace id, or name.
 export async function removeWorkspace(identifier: string): Promise<void> {
-  const data = await loadWorkspaces();
-  await dropWorkspace(data, secretStoreFor(data), identifier);
-  await saveWorkspaces(data);
+  return withAuthLock(async lock => {
+    lock.beginWrite();
+    const data = await loadWorkspaces();
+    await dropWorkspace(data, secretStoreFor(data), identifier);
+    await saveWorkspaces(data);
+  });
 }
 
 // Set default workspace by profile key, workspace id, or name.
 export async function setDefaultWorkspace(identifier: string): Promise<void> {
-  const data = await loadWorkspaces();
+  return withAuthLock(async lock => {
+    lock.beginWrite();
+    const data = await loadWorkspaces();
 
-  const resolved = resolveWorkspace(data, identifier);
-  if (!resolved) {
-    throw new Error(`Workspace ${identifier} not found`);
-  }
+    const resolved = resolveWorkspace(data, identifier);
+    if (!resolved) {
+      throw new Error(`Workspace ${identifier} not found`);
+    }
 
-  data.default_workspace = resolved.key;
-  logger.info('Default workspace set to {profile_key}', { profile_key: resolved.key });
-  await saveWorkspaces(data);
+    data.default_workspace = resolved.key;
+    logger.info('Default workspace set to {profile_key}', { profile_key: resolved.key });
+    await saveWorkspaces(data);
+  });
 }
 
 // Get workspace by profile key, id, or name (or the default when omitted).
@@ -630,10 +622,13 @@ export async function getAllWorkspaceEntries(): Promise<ResolvedWorkspace[]> {
 }
 
 // Clear all workspaces, deleting every profile's credentials first.
-export async function clearAllWorkspaces(): Promise<void> {
-  const data = await loadWorkspaces();
-  await dropAllWorkspaces(data, secretStoreFor(data));
-  await saveWorkspaces({ workspaces: {} });
+export async function clearAllWorkspaces(options: { clearProfile?: boolean } = {}): Promise<void> {
+  return withAuthLock(async lock => {
+    lock.beginWrite();
+    const data = await loadWorkspaces();
+    await dropAllWorkspaces(data, secretStoreFor(data));
+    await saveWorkspaces({ workspaces: {} });
+  }, options);
 }
 
 // Get default workspace ID

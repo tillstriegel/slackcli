@@ -19,6 +19,11 @@ and injecting the version:
 --define __APP_VERSION__=<version from package.json>
 ```
 
+Every compiled build sets `--no-compile-autoload-dotenv` and
+`--no-compile-autoload-bunfig`. The binary must ignore configuration in
+the caller's working directory. When running from source, use a trusted
+checkout and working directory.
+
 A local (untargeted) build also gets `--sourcemap`; cross-compiled targets do
 not. The release workflow calls `bun build` directly with the same flags, so a
 change to them must land in both places.
@@ -217,7 +222,7 @@ policy. No background check, cache read/write or environment override exists.
 
 Release, Homebrew, Pages and Sonar jobs have an original-repository guard.
 They do not publish inherited destinations from this fork. Unit-test failures
-block `test.yml`. The CLI version comes from `package.json` (`0.13.0-till.2`).
+block `test.yml`. The CLI version comes from `package.json` (`0.13.0-till.3`).
 The exact Axios 1.20.0 override is lockfile-bound; all development installs use
 `--ignore-scripts`, including frozen verification installs. No real account,
 Keychain or browser session is needed for testing. See [PRIVACY.md](../../PRIVACY.md).

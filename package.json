@@ -1,6 +1,6 @@
 {
   "name": "slackcli",
-  "version": "0.13.0-till.2",
+  "version": "0.13.0-till.3",
   "description": "SlackCLI privacy fork with direct Slack transport and local credentials",
   "main": "src/index.ts",
   "type": "module",

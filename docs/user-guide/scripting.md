@@ -175,7 +175,9 @@ done
 ## Notes for unattended use
 
 - **Token freshness.** Browser tokens die with the browser session. Supply
-  fresh local stdin credentials or a fresh cURL request. `login-auto` is disabled.
+  fresh local stdin credentials or run
+  `slackcli auth login-auto --workspace-url https://team.slack.com --headless`
+  with an existing SlackCLI browser session. Interactive SSO needs a visible window.
 - **Throttling.** slackcli keeps at most 2 Slack API calls in flight and leaves
   at least 200ms between them, so it does not trip Slack's
   `unexpected_api_call_volume` anomaly detection. Commands that resolve many

@@ -51,6 +51,18 @@ export function slackFileUrl(value: string, allowCdn: boolean = false, base?: UR
   return url;
 }
 
+// Bun writes request diagnostics directly to stderr, outside log redaction.
+export function verboseFetchEnabled(): boolean {
+  return process.env.BUN_CONFIG_VERBOSE_FETCH !== undefined;
+}
+
+export const VERBOSE_FETCH_ERROR = 'Unset BUN_CONFIG_VERBOSE_FETCH before using Slack credentials.';
+
+export function assertSafeSlackTransport(): void {
+  if (verboseFetchEnabled()) throw new Error(VERBOSE_FETCH_ERROR);
+  assertNoSlackProxy();
+}
+
 // Bun can read these variables on each fetch. Fail closed rather than rely on
 // proxy options that differ between runtime versions. Never print their values.
 export function assertNoSlackProxy(env: NodeJS.ProcessEnv = process.env): void {

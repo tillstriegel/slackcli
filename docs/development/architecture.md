@@ -229,7 +229,7 @@ is valid.
 - `authenticateStandard()` and `authenticateBrowser()` build a temporary config,
   call `auth.test`, then persist the real `team_id` / `user_id` from the
   response.
-- `authenticateAuto()` fails closed before any capture. The CLI command is disabled too.
+- `authenticateAuto()` verifies one selected workspace as described below.
 - `getAuthenticatedClient(identifier?)` resolves a stored profile and returns a client.
 
 `credential-input.ts` parses stdin tokens without echoing values. Secret TTY
@@ -243,13 +243,39 @@ before SDK invocation or file access. Use `uploadFileExternal`, which validates
 the returned destination before reading bytes. The actual external-upload URL
 and completion API methods remain available.
 
-## Retained browser helper code (automatic login disabled)
+## Automatic login for one workspace
 
-These modules remain unit-tested for maintenance. No CLI automatic-login path calls them:
+The CLI requires one `--workspace-url`. `authenticateAuto` validates the capture
+origin even for direct callers. Before launch, the CLI checks the proxy
+environment and config directory. It rejects `BUN_CONFIG_VERBOSE_FETCH`
+before browser launch, capture and credential requests. Bun can print request
+details outside LogTape.
 
 1. **`browser-launcher.ts`** — finds a local Chrome/Edge/Chromium/Brave
-   (`SLACKCLI_BROWSER` overrides), launches it against SlackCLI's own profile
-   directory with remote debugging on loopback, and cleans it up.
+   (`SLACKCLI_BROWSER` accepts an absolute executable path), launches it against SlackCLI's own profile
+   directory with remote debugging on loopback. A sibling lock directory
+   excludes concurrent launches, resets and profile deletion through the
+   final credential save. Manual logins, both logout modes, default selection,
+   removal and migration acquire the same lock before reading workspace data.
+   Logins pass the existing lock to the writer after verification.
+   `auth-lock.ts` handles catchable termination signals from acquisition
+   through release. An interrupt during profile reset or creation lets the
+   mutation finish, then stops login before launch. A failed spawn without
+   a PID releases the lock. SIGKILL leaves the lock in place.
+   The launcher checks every existing path component
+   for symlinks and rejects traversal before normalization. Cleanup targets
+   the spawned process group on POSIX and the live child tree on Windows.
+   On Windows, SlackCLI calls `taskkill /T /F` while the leader is alive.
+   Both a successful command and the leader's exit are required to unlock.
+   On macOS, detaching can disrupt Chrome's Keychain access. The system
+   `/usr/bin/perl` creates and verifies a private process group without
+   changing sessions, then replaces itself with the browser. Bun's spawn
+   API cannot request this grouping alone. If the group cannot be confirmed
+   gone after shutdown, login fails and the lock stays in place.
+   Discovery refuses redirects and only accepts a page WebSocket on the same
+   loopback address and port. CDP has no authentication. Local processes
+   that can reach the port could control the session. Capture stays on the
+   first attached page and does not follow SSO popups or new tabs.
 2. **`cdp-client.ts`** — a ~200-line Chrome DevTools Protocol client over Bun's
    WebSocket. Playwright would be the obvious alternative, but SlackCLI ships as
    a `bun build --compile` binary: bundling Playwright blows the 150 MB CI
@@ -257,8 +283,10 @@ These modules remain unit-tested for maintenance. No CLI automatic-login path ca
    all. The transport edge (`connectCdpSocket`) is kept a few lines long;
    everything decidable lives in `createCdpSession`, behind a `CdpSocket` seam so
    it unit-tests without a browser.
-3. **`browser-auth.ts`** requires one explicit HTTPS origin before sending
-   a CDP command. It accepts a single workspace label under `slack.com` or
+3. **`browser-auth.ts`** limits capture to 2,147,483,647 milliseconds.
+   A nonempty `Page.navigate` error returns `navigation_failed` without
+   recording the browser's error text. Capture requires one explicit HTTPS
+   origin before sending a CDP command. It accepts a single workspace label under `slack.com` or
    `enterprise.slack.com` and rejects known shared hosts such as
    `join.slack.com` and `status.slack.com`. This list is incomplete. URL
    checks alone cannot prove that a host serves a workspace.
@@ -267,23 +295,31 @@ These modules remain unit-tested for maintenance. No CLI automatic-login path ca
    request bodies. Its only source for the workspace token is `localConfig_v2`.
    In one synchronous evaluation it checks both the document and location
    origins against `https://app.slack.com` and scans the parsed team records.
-   A second match for the selected origin stops capture before any team data
-   leaves the page. The host rechecks the returned URL and token format.
+   The page validates the raw ASCII authority before dropping a storage URL
+   path. The CLI still requires a bare origin. The team map key supplies a
+   missing ID when it has the form of a team ID. A conflicting ID or second
+   match stops capture before any team data leaves the page. The host checks
+   the projected origin and token format.
 
    The helper queries cookies only for `/api/auth.test` on the selected
    workspace. CDP filters by path, so both `/` and `/api/` cookies can match.
-   Exactly one `d` cookie must apply. Host-only cookies require an exact host
-   match. Domain cookies can also match a parent such as `enterprise.slack.com`
-   or `slack.com`. Duplicate candidates fail even when their values agree.
-   The helper decodes the value once and checks its syntax.
+   Exactly one `d` cookie must apply. Only a root-path, unpartitioned
+   domain cookie for `.slack.com` covers both API and file requests.
+   Duplicate, narrow or malformed candidates fail immediately. A missing
+   or expired persistent cookie causes another storage read and cookie check within the same
+   deadline. The helper decodes the value once and checks its syntax.
 
    Cookies scoped to other methods such as `/api/users.info` are invisible
    to this query. A unique match for `auth.test` does not guarantee that the
    browser would send the same cookie for another method.
 
 These checks cannot establish whether a session is live, bind a shared cookie
-to a single workspace, or restrict browser traffic. Automatic login remains
-disabled in both the CLI and the library.
+to a single workspace, or restrict browser traffic. The browser can contact
+its vendor and SSO providers. `authenticateAuto` closes the browser
+before verifying the one selected origin and releases the lock in `finally`.
+It requires a matching URL from `auth.test` and checks any captured team ID
+before saving. The CLI reports success without printing credentials.
+`auth list` redacts token-shaped metadata before display.
 
 ## Parsers
 
@@ -363,8 +399,8 @@ pieces:
   text, file contents or search queries** — log IDs, method names, counts,
   statuses and durations. `SlackClient.request()` logs only param *names*, at
   `trace`. The SDK adapter drops `@slack/web-api`'s debug output, which
-  serialises full request bodies. Retained browser helpers log outcomes and typed
-  failure reasons only (automatic login is disabled): `cdp` never logs command `params`/`result` or event
+  serialises full request bodies. Browser helpers log outcomes and typed
+  failure reasons only. `cdp` never logs command `params`/`result` or event
   payloads or raw protocol errors, `browser-auth` logs outcomes without
   workspace data, and the launcher logs the start URL's origin
   only. A corrupt `workspaces.json` is logged by its parse error, with quoted

@@ -95,9 +95,9 @@ export function formatWorkspace(
     ? `\n  Secrets: ${chalk.cyan(config.secret_backend)}`
     : '';
 
-  return `${chalk.bold(config.workspace_name)} ${defaultBadge}
+  return redactDiagnostic(`${chalk.bold(config.workspace_name)} ${defaultBadge}
   ID: ${config.workspace_id}${profileLine}
-  Auth: ${authType}${secretLine}`;
+  Auth: ${authType}${secretLine}`);
 }
 
 // Format channel list

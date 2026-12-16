@@ -1,4 +1,10 @@
-import { canonicalWorkspaceOrigin } from './slack-url-policy.ts';
+import type { AuthLock } from './auth-lock.ts';
+import {
+  captureOrigin, captureSlackTokens, openBrowserSession, validCaptureTimeout,
+  type BrowserSessionFailure, type CaptureFailure,
+} from './browser-auth.ts';
+import { BrowserShutdownError, withAuthLock } from './browser-launcher.ts';
+import { assertSafeSlackTransport, canonicalWorkspaceOrigin } from './slack-url-policy.ts';
 import { getLogger } from '@logtape/logtape';
 import { SlackClient } from './slack-client.ts';
 import { addWorkspace, getWorkspace } from './workspaces.ts';
@@ -41,6 +47,14 @@ export async function authenticateStandard(
   profile?: string,
   secretBackend: SecretBackend = 'file'
 ): Promise<AuthResult> {
+  assertSafeSlackTransport();
+  return withAuthLock(lock => loginStandard(lock, token, workspaceName, profile, secretBackend));
+}
+
+async function loginStandard(
+  lock: AuthLock,
+  token: string, workspaceName: string, profile: string | undefined, secretBackend: SecretBackend
+): Promise<AuthResult> {
   // Create a temporary config to test the token
   const tempConfig: StandardAuthConfig = {
     workspace_id: 'temp',
@@ -64,7 +78,7 @@ export async function authenticateStandard(
     };
 
     // Save the workspace
-    const profileKey = await addWorkspace(config, profile, secretBackend);
+    const profileKey = await addWorkspace(lock, config, profile, secretBackend);
     logAuthenticated(config.auth_type, config.workspace_id, profileKey);
 
     return { config, profileKey };
@@ -83,7 +97,17 @@ export async function authenticateBrowser(
   profile?: string,
   secretBackend: SecretBackend = 'file'
 ): Promise<AuthResult> {
-  workspaceUrl = canonicalWorkspaceOrigin(workspaceUrl);
+  const origin = canonicalWorkspaceOrigin(workspaceUrl);
+  assertSafeSlackTransport();
+  return withAuthLock(lock => loginBrowser(lock, xoxdToken, xoxcToken, origin, workspaceName, profile, secretBackend));
+}
+
+// Automatic login already holds the profile lock through verification and save.
+async function loginBrowser(
+  lock: AuthLock,
+  xoxdToken: string, xoxcToken: string, workspaceUrl: string, workspaceName: string | undefined,
+  profile: string | undefined, secretBackend: SecretBackend, expectedTeam?: { id?: string }
+): Promise<AuthResult> {
   // Extract workspace name from URL if not provided
   const defaultName = extractSlackWorkspaceName(workspaceUrl);
 
@@ -102,6 +126,16 @@ export async function authenticateBrowser(
   try {
     const authTest = await client.testAuth();
 
+    // Automatic capture selects one origin. Never save a different identity
+    // returned by Slack under that origin, even for a shared session cookie.
+    if (expectedTeam && (
+      authTest.ok !== true ||
+      typeof authTest.team_id !== 'string' || !/^T[A-Z0-9]+$/.test(authTest.team_id) ||
+      typeof authTest.user_id !== 'string' || !/^[UW][A-Z0-9]+$/.test(authTest.user_id) ||
+      (expectedTeam.id !== undefined && expectedTeam.id !== authTest.team_id) ||
+      captureOrigin(authTest.url) !== workspaceUrl
+    )) throw new Error('Slack did not confirm the selected workspace');
+
     // Update with real workspace info
     const config: BrowserAuthConfig = {
       ...tempConfig,
@@ -111,7 +145,7 @@ export async function authenticateBrowser(
     };
 
     // Save the workspace
-    const profileKey = await addWorkspace(config, profile, secretBackend);
+    const profileKey = await addWorkspace(lock, config, profile, secretBackend);
     logAuthenticated(config.auth_type, config.workspace_id, profileKey);
 
     return { config, profileKey };
@@ -121,25 +155,58 @@ export async function authenticateBrowser(
   }
 }
 
-export interface AutoLoginResult {
-  saved: WorkspaceConfig[];
-  failed: Array<{ workspaceUrl: string; error: string }>;
-}
-
 export interface AutoLoginOptions {
   headless?: boolean;
-  workspaceUrl?: string;
+  workspaceUrl: string;
   timeoutMs?: number;
   onProgress?: (line: string) => void;
   secretBackend?: SecretBackend;
 }
 
-// Retained compatibility entry point. Automatic capture is disabled before
-// browser, filesystem or network activity, for every option combination.
-export async function authenticateAuto(
-  _options: AutoLoginOptions = {}
-): Promise<AutoLoginResult> {
-  throw new Error('login-auto is disabled in this privacy fork. Use local stdin authentication.');
+type AutoLoginFailure = BrowserSessionFailure | CaptureFailure | 'invalid_backend'
+  | 'browser_failed' | 'workspace_mismatch' | 'authentication_failed';
+
+export class AutoLoginError extends Error {
+  constructor(readonly reason: AutoLoginFailure, message: string) {
+    super(message);
+  }
+}
+
+export async function authenticateAuto(options: AutoLoginOptions): Promise<void> {
+  const workspaceUrl = captureOrigin(options?.workspaceUrl);
+  if (!workspaceUrl) {
+    throw new AutoLoginError('invalid_workspace', 'Supply one --workspace-url such as https://team.slack.com');
+  }
+  const { timeoutMs, headless, onProgress, secretBackend = 'file' } = options;
+  if (timeoutMs !== undefined && !validCaptureTimeout(timeoutMs)) {
+    throw new AutoLoginError('invalid_timeout', 'Invalid sign-in timeout.');
+  }
+  if (secretBackend !== 'file') throw new AutoLoginError('invalid_backend', 'Use file storage.');
+
+  try {
+    const browser = await openBrowserSession({ workspaceUrl, headless });
+    if (!browser.ok) throw new AutoLoginError(browser.reason, browser.message);
+    try {
+      const capture = await captureSlackTokens(browser.session, { workspaceUrl, headless, timeoutMs, onProgress });
+      if (!capture.ok) throw new AutoLoginError(capture.reason, capture.message);
+      await browser.closeBrowser();
+      const [team] = capture.workspaces;
+      if (capture.workspaces.length !== 1 || team?.workspaceUrl !== workspaceUrl) {
+        throw new AutoLoginError('workspace_mismatch', 'Could not identify one matching workspace.');
+      }
+      try {
+        await loginBrowser(browser.lock, capture.xoxd, team.xoxc, workspaceUrl, undefined, undefined, 'file', { id: team.teamId });
+      } catch {
+        throw new AutoLoginError('authentication_failed', 'Could not verify or save the selected Slack workspace.');
+      }
+    } finally {
+      await browser.stop();
+    }
+  } catch (error) {
+    if (error instanceof AutoLoginError) throw error;
+    if (error instanceof BrowserShutdownError) throw new AutoLoginError('browser_failed', error.message);
+    throw new AutoLoginError('browser_failed', 'Could not complete the dedicated browser session.');
+  }
 }
 
 // Get authenticated client for workspace

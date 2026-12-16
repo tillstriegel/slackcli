@@ -23,7 +23,8 @@ claude --plugin-dir ./plugins/slackcli
 ## What the skill does
 
 The following describes the inherited upstream skill. Its Homebrew/release
-installation and `login-auto` recovery paths do not apply to this privacy fork.
+installation and unscoped `login-auto` recovery paths do not apply to this privacy fork.
+The fork requires a single explicit `--workspace-url` even with `--headless`.
 
 1. **Checks that `slackcli` is installed.** If it is missing, the skill asks
    before installing it, either through Homebrew or as a checksum-verified

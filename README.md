@@ -1,4 +1,4 @@
-> **Privacy fork (`0.13.0-till.2`)**: read [PRIVACY.md](PRIVACY.md). Automatic browser login and upstream updates are disabled. Logs are opt-in. Build this fork locally; upstream packages do not include these changes.
+> **Privacy fork (`0.13.0-till.3`)**: read [PRIVACY.md](PRIVACY.md). Automatic login requires one workspace URL. Upstream updates remain disabled. Logs are opt-in. Build this fork locally; upstream packages do not include these changes.
 
 <div align="center">
 
@@ -56,9 +56,12 @@ bun run build
 ```
 
 See the [fork installation guide](docs/user-guide/installation.md).
-Authenticate with local stdin:
+Sign in to one workspace in a dedicated browser, or use local stdin.
+The browser may contact its vendor and share sign-in data with an SSO provider.
 
 ```bash
+./dist/slackcli auth login-auto --workspace-url https://team.slack.com
+# Or supply a Slack app token:
 ./dist/slackcli auth login --token-stdin --workspace-name="My Team" < token.txt
 # Or a saved browser DevTools request:
 ./dist/slackcli auth parse-curl --login < curl-command.txt
@@ -158,7 +161,7 @@ flowchart LR
 
 | Method | Command | Best for |
 |---|---|---|
-| **Automatic browser login** | `slackcli auth login-auto` | Disabled in this privacy fork. |
+| **Automatic browser login** | `slackcli auth login-auto --workspace-url https://team.slack.com` | Sign in through a dedicated Chromium profile. |
 | **Slack app token** | `slackcli auth login --token-stdin --workspace-name="My Team" < token.txt` | Bots, CI, service accounts, long-lived automation. |
 | **Parse a DevTools cURL** | `slackcli auth parse-curl --login < curl-command.txt` | Locked-down browsers, or when you already copied the request. |
 | **Browser tokens by hand** | `slackcli auth login-browser --tokens-stdin --workspace-url=https://team.slack.com < tokens.json` | Full control, or scripted provisioning. |
@@ -168,7 +171,7 @@ they back `saved list` and `conversations unread` with Slack's own native endpoi
 rather than approximations. Slack app tokens are more stable and survive a browser logout.
 
 `slackcli auth extract-tokens` prints the manual walkthrough.
-The security model, the OAuth scopes each command needs, and the disabled automatic login policy are all in the [authentication guide](docs/user-guide/authentication.md).
+The security model, the OAuth scopes each command needs, and automatic login requirements are all in the [authentication guide](docs/user-guide/authentication.md).
 
 </details>
 
@@ -183,7 +186,7 @@ Configuration lives in `~/.config/slackcli/` (directory mode `0700`):
 |---|---|
 | `workspaces.json` | Workspace credentials (mode `0600`) |
 | `update-check.json` | Legacy upstream cache; this fork does not read or update it |
-| `browser-profile/` | Legacy upstream profile; this fork does not launch it |
+| `browser-profile/` | Dedicated, reusable browser session for automatic login |
 
 `workspaces.json` and `browser-profile/` both hold **live credentials** — do not commit,
 sync, or share them. `slackcli auth logout` clears both.
@@ -204,7 +207,7 @@ for the version you have installed.
 
 | Command | Does |
 |---|---|
-| `auth login-auto` | Disabled in the privacy fork |
+| `auth login-auto` | Sign in to one workspace selected by `--workspace-url` |
 | `auth login` | Sign in with a standard Slack app token (`xoxb-*` / `xoxp-*`) |
 | `auth login-browser` | Sign in with browser session tokens (`xoxd-*` + `xoxc-*`) |
 | `auth parse-curl` | Extract tokens from a cURL command copied out of DevTools |

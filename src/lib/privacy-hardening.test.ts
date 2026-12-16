@@ -163,16 +163,22 @@ it('refuses upload POST redirects instead of sending bytes to the destination', 
   } finally { await rm(dir, { recursive: true, force: true }); }
 });
 
-it('refuses ambient proxy settings at the real request and download boundaries', async () => {
-  const saved = process.env.HTTPS_PROXY;
-  process.env.HTTPS_PROXY = 'http://127.0.0.1:9999';
+it.each([
+  ['HTTPS_PROXY', 'http://127.0.0.1:9999', 'proxy'],
+  ['BUN_CONFIG_VERBOSE_FETCH', 'curl', 'BUN_CONFIG_VERBOSE_FETCH'],
+])('refuses %s at the request and download boundaries', async (name, value, message) => {
+  const saved = process.env[name];
+  process.env[name] = value;
   globalThis.fetch = (async () => { throw new Error('must not fetch'); }) as unknown as typeof fetch;
   try {
-    await expect(new SlackClient(config(), options).testAuth()).rejects.toThrow('proxy');
-    await expect(new SlackClient(config(), options).fetchFile('https://files.slack.com/file')).rejects.toThrow('proxy');
+    await expect(new SlackClient(config(), options).testAuth()).rejects.toThrow(message);
+    await expect(new SlackClient(config(), options).fetchFile('https://files.slack.com/file')).rejects.toThrow(message);
     const standard = new SlackClient({ workspace_id: 'TFAKE', workspace_name: 'Fake', auth_type: 'standard', token: 'xoxb-FAKE', token_type: 'bot' }, options);
-    await expect(standard.testAuth()).rejects.toThrow('proxy');
-  } finally { if (saved === undefined) delete process.env.HTTPS_PROXY; else process.env.HTTPS_PROXY = saved; }
+    await expect(standard.testAuth()).rejects.toThrow(message);
+  } finally {
+    if (saved === undefined) delete process.env[name];
+    else process.env[name] = saved;
+  }
 });
 
 it.each([301, 302, 303, 307, 308])('keeps SDK HTTP %i responses from forwarding credentials', async status => {

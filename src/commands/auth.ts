@@ -1,6 +1,6 @@
-import { Command } from 'commander';
+import { Command, InvalidArgumentError } from 'commander';
 import ora, { type Ora } from 'ora';
-import { authenticateStandard, authenticateBrowser } from '../lib/auth.ts';
+import { authenticateStandard, authenticateBrowser, authenticateAuto, AutoLoginError } from '../lib/auth.ts';
 import {
   getAllWorkspaceEntries,
   setDefaultWorkspace,
@@ -13,7 +13,7 @@ import { success, error, info, warning, formatWorkspace } from '../lib/formatter
 import chalk from 'chalk';
 import { parseCurlCommand, type ParsedCurlResult } from '../lib/curl-parser.ts';
 import { resolveCurlInput, type CurlInputResult } from '../lib/curl-input.ts';
-import { clearBrowserProfile } from '../lib/browser-launcher.ts';
+import { MAX_CAPTURE_TIMEOUT_MS } from '../lib/browser-auth.ts';
 import { parseStandardToken, parseBrowserTokens, readCredentialStdin } from '../lib/credential-input.ts';
 import { confirmWrite } from './usergroups.ts';
 import type { SecretBackend } from '../types/index.ts';
@@ -181,14 +181,38 @@ export function createAuthCommand(): Command {
   // Login by capturing tokens from a browser session
   auth
     .command('login-auto')
-    .description('Disabled in the privacy fork: browser capture cannot guarantee private networking')
-    .option('--workspace-url <url>', 'Disabled')
-    .option('--headless', 'Disabled')
-    .option('--timeout <seconds>', 'Disabled')
-    .option('--secret-backend <backend>', 'Disabled', 'file')
-    .action(() => {
-      error('login-auto is disabled in this privacy fork. Use auth login --token-stdin or auth parse-curl with local stdin.');
-      process.exitCode = 1;
+    .description('Sign in to one Slack workspace in a dedicated browser profile')
+    .allowExcessArguments(false)
+    .requiredOption('--workspace-url <url>', 'One HTTPS Slack workspace origin', (value, previous) => {
+      if (previous !== undefined) throw new InvalidArgumentError('Supply --workspace-url only once.');
+      return value;
+    })
+    .option('--headless', 'Use an existing SlackCLI browser session without a window')
+    .option('--timeout <seconds>', 'Seconds to wait for sign-in', '300')
+    .option('--secret-backend <backend>', 'Credential storage (file only)', 'file')
+    .action(async (options) => {
+      const seconds = Number(options.timeout);
+      const maxSeconds = Math.floor(MAX_CAPTURE_TIMEOUT_MS / 1000);
+      if (!Number.isSafeInteger(seconds) || seconds <= 0 || seconds > maxSeconds) {
+        error(`--timeout must be a whole number from 1 to ${maxSeconds} seconds`);
+        process.exitCode = 1;
+        return;
+      }
+      const secretBackend = resolveSecretBackend(options.secretBackend);
+      info('The browser may contact its vendor and share sign-in data with your SSO provider.');
+      try {
+        await authenticateAuto({
+          workspaceUrl: options.workspaceUrl,
+          headless: Boolean(options.headless),
+          timeoutMs: seconds * 1000,
+          secretBackend,
+          onProgress: info,
+        });
+        success('Authenticated the selected Slack workspace.');
+      } catch (err) {
+        error(err instanceof AutoLoginError ? err.message : 'Automatic login failed.');
+        process.exitCode = 1;
+      }
     });
 
   // List all workspaces
@@ -255,26 +279,14 @@ export function createAuthCommand(): Command {
     .option('--keep-browser-session', 'Leave the login-auto browser profile signed in')
     .action(async (options) => {
       try {
-        await clearAllWorkspaces();
-
-        // The browser profile is a credential store in its own right: while it
-        // exists, `login-auto` re-mints valid tokens with no interaction. A
-        // logout that left it behind would report a logout it did not perform.
-        if (options.keepBrowserSession) {
-          warning('Browser session kept — the inherited browser session remains stored.');
-        } else {
-          const cleared = await clearBrowserProfile();
-          // Never silent about a profile left behind: it is a live credential,
-          // and a logout the user believes is complete would not be.
-          if (!cleared.cleared && cleared.reason === 'not_ours') {
-            warning(
-              `Left ${cleared.path} alone — slackcli did not create it, so it was not deleted.`
-            );
-            console.log(chalk.dim('   Remove it yourself if it holds a Slack session.'));
-          }
+        if (process.env.SLACKCLI_BROWSER_PROFILE) {
+          warning('SLACKCLI_BROWSER_PROFILE is unsupported. Any previous custom browser session must be cleared separately.');
         }
-
-        success('Logged out from all workspaces');
+        await clearAllWorkspaces({ clearProfile: !options.keepBrowserSession });
+        if (options.keepBrowserSession) {
+          warning('Browser session kept — the dedicated profile remains stored.');
+        }
+        success('Cleared local workspace credentials.');
       } catch (err: any) {
         error('Failed to logout', err.message);
         process.exit(1);
@@ -286,7 +298,7 @@ export function createAuthCommand(): Command {
     .command('extract-tokens')
     .description('Show guide for extracting browser tokens')
     .action(() => {
-      info('Automatic browser capture is disabled in this privacy fork. Copy a cURL request from your own browser and supply it through local stdin or --from-clipboard.');
+      info('For automatic login, use auth login-auto --workspace-url https://team.slack.com. For manual login, copy a cURL request from your own browser and supply it through local stdin or --from-clipboard.');
       console.log('1. Open your Slack workspace in a web browser');
       console.log('2. Open Developer Tools (F12 or Cmd+Option+I)');
       console.log('3. Go to the Network tab');

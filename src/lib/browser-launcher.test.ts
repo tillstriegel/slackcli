@@ -7,8 +7,8 @@ import { resetSync, type LogRecord } from '@logtape/logtape';
 import { configureLogging } from './logger';
 import {
   findBrowser,
+  findPageTarget,
   defaultProfileDir,
-  escapeEre,
   isSafeStartUrl,
   launchBrowser,
   waitForPageTarget,
@@ -89,6 +89,18 @@ describe('findBrowser', () => {
     expect(await findBrowser(existsAmong([CHROME_MAC]), 'darwin')).toBeNull();
   });
 
+  it('refuses empty or relative overrides and relative PATH entries', async () => {
+    for (const value of ['', '.', './chrome', 'chrome', '../chrome']) {
+      process.env.SLACKCLI_BROWSER = value;
+      expect(await findBrowser(async () => true, 'darwin')).toBeNull();
+    }
+    process.env.SLACKCLI_BROWSER = '\\chrome.exe';
+    expect(await findBrowser(async () => true, 'win32')).toBeNull();
+    delete process.env.SLACKCLI_BROWSER;
+    process.env.PATH = '.:bin::../tools';
+    expect(await findBrowser(async candidate => !candidate.startsWith('/'), 'linux')).toBeNull();
+  });
+
   it('resolves a bare executable name from PATH', async () => {
     process.env.PATH = '/opt/bin';
     const found = await findBrowser(existsAmong(['/opt/bin/chromium']), 'freebsd');
@@ -129,7 +141,7 @@ describe('findBrowser on Windows', () => {
     // expected value here is composed with `win32.join`, not the host's
     // `join` — the assertion is about the executable *name*, not about
     // whichever path syntax the test happens to run on.
-    const dir = '/tools/chrome';
+    const dir = 'C:\\tools\\chrome';
     process.env.PATH = dir;
     const probed: string[] = [];
     const found = await findBrowser(async (p) => {
@@ -155,20 +167,6 @@ describe('isSafeStartUrl (launcher gate)', () => {
 
   it('accepts an https URL', () => {
     expect(isSafeStartUrl('https://app.slack.com/client')).toBe(true);
-  });
-});
-
-describe('escapeEre', () => {
-  it('escapes regex metacharacters so pkill -f matches literally', () => {
-    expect(escapeEre('/tmp/foo.bar+baz(qux)')).toBe(
-      '/tmp/foo\\.bar\\+baz\\(qux\\)'
-    );
-  });
-
-  it('leaves a plain path unchanged', () => {
-    expect(escapeEre('/home/user/slackcli-profile')).toBe(
-      '/home/user/slackcli-profile'
-    );
   });
 });
 
@@ -199,7 +197,7 @@ describe('buildLaunchArgs', () => {
       expect(result.ok).toBe(false);
       if (!result.ok) {
         expect(result.reason).toBe('invalid_start_url');
-        expect(result.message).toContain(startUrl);
+        expect(result.message).not.toContain(startUrl);
       }
     }
   );
@@ -214,82 +212,32 @@ describe('hasExited', () => {
 });
 
 describe('signalBrowserTree', () => {
-  function fakeChild(pid: number | undefined, kill: (signal?: NodeJS.Signals | number) => boolean = () => true) {
-    const signals: Array<NodeJS.Signals | number | undefined> = [];
-    return {
-      signals,
-      child: {
-        pid,
-        kill: (signal?: NodeJS.Signals | number) => {
-          signals.push(signal);
-          return kill(signal);
-        },
-      },
-    };
-  }
-
-  function recorder() {
-    const spawned: Array<[string, string[]]> = [];
-    const swept: string[] = [];
-    return {
-      spawned,
-      swept,
-      spawnProcess: (command: string, args: string[]) => {
-        spawned.push([command, args]);
-      },
-      sweep: (dir: string) => {
-        swept.push(dir);
-      },
-    };
-  }
-
-  it('does nothing for a child that never got a pid', () => {
-    const { child, signals } = fakeChild(undefined);
-    const deps = recorder();
-    signalBrowserTree(child, '/p', 'SIGKILL', { platform: 'linux', ...deps });
-    expect(signals).toEqual([]);
-    expect(deps.spawned).toEqual([]);
-    expect(deps.swept).toEqual([]);
+  it('only targets the spawned group, including after its leader exits', () => {
+    const signals: unknown[] = [];
+    const child = { pid: 42, exitCode: null, signalCode: null,
+      kill(signal?: string | number) { signals.push(signal); return true; } };
+    const group = (pid: number, signal?: string | number) => { signals.push([pid, signal]); return true; };
+    signalBrowserTree(child, 'SIGTERM', 'darwin', group);
+    signalBrowserTree({ ...child, exitCode: 0 }, 'SIGKILL', 'linux', group);
+    signalBrowserTree({ ...child, pid: undefined }, 'SIGKILL', 'linux', group);
+    expect(signals).toEqual(['SIGTERM', [-42, 'SIGKILL']]);
   });
 
-  it('signals the child without sweeping helpers on SIGTERM', () => {
-    const { child, signals } = fakeChild(42);
-    const deps = recorder();
-    signalBrowserTree(child, '/p', 'SIGTERM', { platform: 'linux', ...deps });
-    expect(signals).toEqual(['SIGTERM']);
-    expect(deps.swept).toEqual([]);
-    expect(deps.spawned).toEqual([]);
+  it('only treats a missing group as a harmless signal failure', () => {
+    const child = { pid: 42, exitCode: 0, signalCode: null, kill: () => true };
+    for (const code of ['ESRCH', 'EPERM', 'EINVAL', undefined]) {
+      const deny = () => { throw Object.assign(new Error('Cannot signal group'), { code }); };
+      expect(signalBrowserTree(child, 'SIGKILL', 'linux', deny)).toBe(code === 'ESRCH');
+    }
   });
 
-  it('sweeps the profile helpers on SIGKILL, even when the child is already gone', () => {
-    const { child, signals } = fakeChild(42, () => {
-      throw new Error('ESRCH');
-    });
-    const deps = recorder();
-    signalBrowserTree(child, '/p', 'SIGKILL', { platform: 'darwin', ...deps });
-    expect(signals).toEqual(['SIGKILL']);
-    expect(deps.swept).toEqual(['/p']);
-  });
-
-  it('tears the tree down with taskkill on Windows instead of signalling', () => {
-    const { child, signals } = fakeChild(42);
-    const deps = recorder();
-    signalBrowserTree(child, 'C:\\p', 'SIGKILL', { platform: 'win32', ...deps });
-    expect(deps.spawned).toEqual([['taskkill', ['/pid', '42', '/T', '/F']]]);
-    expect(signals).toEqual([]);
-    expect(deps.swept).toEqual([]);
-  });
-
-  it('swallows a taskkill that cannot be started', () => {
-    const { child } = fakeChild(42);
-    expect(() =>
-      signalBrowserTree(child, 'C:\\p', 'SIGTERM', {
-        platform: 'win32',
-        spawnProcess: () => {
-          throw new Error('ENOENT');
-        },
-      })
-    ).not.toThrow();
+  it('does not pass the PID of a dead Windows process to taskkill', () => {
+    const pids: number[] = [];
+    const taskkill = (pid: number) => { pids.push(pid); return { status: 0 }; };
+    const child = { pid: 42, exitCode: null, signalCode: null, kill: () => true };
+    signalBrowserTree(child, 'SIGKILL', 'win32', undefined, taskkill);
+    signalBrowserTree({ ...child, exitCode: 0 }, 'SIGKILL', 'win32', undefined, taskkill);
+    expect(pids).toEqual([42]);
   });
 });
 
@@ -298,10 +246,11 @@ describe('launchBrowser', () => {
     // SLACKCLI_BROWSER rather than a path from the platform table: the table is
     // per-OS, so a macOS path resolves to nothing on the Linux CI runner and
     // the run fails at browser_not_found before it ever reaches the URL check.
-    process.env.SLACKCLI_BROWSER = '/fake/browser';
+    const fakeBrowser = join(tmpdir(), 'slackcli-fake-browser');
+    process.env.SLACKCLI_BROWSER = fakeBrowser;
     const result = await launchBrowser({
       startUrl: '--proxy-server=127.0.0.1:9931',
-      fileExists: existsAmong(['/fake/browser']),
+      fileExists: existsAmong([fakeBrowser]),
       profileDir: join(tmpdir(), `slackcli-launch-guard-${Math.random().toString(36).slice(2)}`),
     });
 
@@ -315,10 +264,10 @@ describe('launchBrowser', () => {
   });
 
   it('reports browser_not_found when nothing resolves', async () => {
-    process.env.SLACKCLI_BROWSER = '/nonexistent/browser';
+    process.env.SLACKCLI_BROWSER = join(tmpdir(), 'slackcli-nonexistent-browser');
     const result = await launchBrowser({
       fileExists: existsAmong([]),
-      profileDir: `${tmpdir()}/slackcli-launch-missing-test`,
+      profileDir: join(tmpdir(), 'slackcli-launch-missing-test'),
     });
 
     expect(result.ok).toBe(false);
@@ -431,9 +380,6 @@ describe('clearBrowserProfile', () => {
     expect(existsSync(dir)).toBe(false);
   });
 
-  // The case that matters: SLACKCLI_BROWSER_PROFILE is user input and this is a
-  // recursive delete. Pointed at a real browser profile or a home directory, an
-  // unguarded rm destroys it and still reports success.
   it('refuses to delete a directory it did not create', async () => {
     const dir = scratch();
     await mkdir(join(dir, 'irreplaceable'), { recursive: true });
@@ -547,9 +493,9 @@ describe('defaultProfileDir', () => {
     expect(dir).toContain('browser-profile');
   });
 
-  it('honours SLACKCLI_BROWSER_PROFILE', () => {
+  it('ignores SLACKCLI_BROWSER_PROFILE for cleanup', () => {
     process.env.SLACKCLI_BROWSER_PROFILE = '/tmp/custom-profile';
-    expect(defaultProfileDir()).toBe('/tmp/custom-profile');
+    expect(defaultProfileDir()).not.toBe('/tmp/custom-profile');
   });
 });
 
@@ -574,6 +520,176 @@ describe.skipIf(process.platform === 'win32')('launchBrowser logging', () => {
   });
 
   const find = (text: string) => records.find((r) => r.message.join('').includes(text));
+
+  it('rejects symlink ancestors and traversal before launch, reset or deletion', async () => {
+    const target = join(dir, 'target');
+    await mkdir(join(target, 'nested'), { recursive: true });
+    await symlink(join(target, 'nested'), join(dir, 'link'));
+    for (const root of [dir, target, join(target, 'nested')]) {
+      await mkdir(join(root, 'profile'));
+      await writeFile(join(root, 'profile', '.slackcli-browser-profile'), 'slackcli browser profile\nv1\n');
+      await writeFile(join(root, 'profile', 'keep'), 'dummy');
+    }
+    for (const profileDir of [dir + '/link/profile', dir + '/link/../profile', dir + '/target/../profile']) {
+      expect(await clearBrowserProfile(profileDir)).toMatchObject({ cleared: false });
+      expect(await resetProfileIfStale(profileDir)).toBe(false);
+      expect(await launchBrowser({ profileDir })).toMatchObject({ ok: false });
+      expect(find('Launching browser')).toBeUndefined();
+    }
+    for (const root of [dir, target, join(target, 'nested')]) {
+      expect(existsSync(join(root, 'profile', 'keep'))).toBe(true);
+    }
+  });
+
+  it('excludes a second launch and logout while the profile is in use', async () => {
+    const profileDir = join(dir, 'busy profile');
+    await writeFile(process.env.SLACKCLI_BROWSER!, '#!/bin/sh\necho 1234 > "${2#--user-data-dir=}/DevToolsActivePort"\nexec sleep 10\n');
+    const first = await launchBrowser({ profileDir, launchTimeoutMs: 1200 });
+    expect(first.ok).toBe(true);
+    if (!first.ok) return;
+    try {
+      const second = await launchBrowser({ profileDir, launchTimeoutMs: 1200 });
+      if (second.ok) await second.stop();
+      expect(second.ok).toBe(false);
+      expect(await clearBrowserProfile(profileDir)).toMatchObject({ cleared: false, reason: 'busy' });
+      expect(existsSync(join(profileDir, 'DevToolsActivePort'))).toBe(true);
+    } finally {
+      await first.stop();
+    }
+    expect(await clearBrowserProfile(profileDir)).toEqual({ cleared: true });
+  });
+
+  it('rejects directories and non-executable browser overrides', async () => {
+    const file = join(dir, 'untrusted');
+    await writeFile(file, 'exit 1', { mode: 0o600 });
+    for (const path of [dir, file]) {
+      process.env.SLACKCLI_BROWSER = path;
+      expect(await findBrowser()).toBeNull();
+    }
+  });
+
+  it.skipIf(process.platform !== 'darwin')('keeps the login session and isolates the macOS group', async () => {
+    const { dlopen } = await import('bun:ffi');
+    const libc = dlopen('/usr/lib/libSystem.B.dylib', {
+      getpgid: { args: ['i32'], returns: 'i32' },
+      getsid: { args: ['i32'], returns: 'i32' },
+    });
+    const profileDir = join(dir, 'session');
+    await writeFile(process.env.SLACKCLI_BROWSER!, [
+      '#!/bin/sh',
+      'echo $$ > "${2#--user-data-dir=}/pid"',
+      'echo 1234 > "${2#--user-data-dir=}/DevToolsActivePort"',
+      'exec sleep 10',
+    ].join('\n'));
+    const result = await launchBrowser({ profileDir, launchTimeoutMs: 1200 });
+    try {
+      expect(result.ok).toBe(true);
+      const pid = Number(await Bun.file(join(profileDir, 'pid')).text());
+      expect(libc.symbols.getsid(pid)).toBe(libc.symbols.getsid(0));
+      expect(libc.symbols.getpgid(pid)).toBe(pid);
+      expect(libc.symbols.getpgid(pid)).not.toBe(libc.symbols.getpgid(0));
+    } finally {
+      if (result.ok) await result.stop();
+      libc.close();
+    }
+  });
+
+  it('keeps the lock if group shutdown cannot be verified', async () => {
+    const profileDir = join(dir, 'unverified');
+    const kill = process.kill;
+    try {
+      process.kill = (pid, signal) => {
+        if (pid < 0 && signal === 0) throw Object.assign(new Error('Probe denied'), { code: 'EPERM' });
+        return kill(pid, signal);
+      };
+      await expect(launchBrowser({ profileDir, launchTimeoutMs: 1200 })).rejects.toThrow('remains locked');
+      expect(existsSync(profileDir + '.lock')).toBe(true);
+    } finally {
+      process.kill = kill;
+    }
+  }, 8000);
+
+  for (const denied of [true, false]) {
+    it('retains the Linux lock on interrupt with a surviving helper and signal denied=' + denied, async () => {
+      const profileDir = join(dir, 'survivor');
+      await writeFile(process.env.SLACKCLI_BROWSER!, [
+        '#!/bin/sh',
+        'sleep 15 &',
+        'echo $! > "${2#--user-data-dir=}/helper"',
+        'echo 1234 > "${2#--user-data-dir=}/DevToolsActivePort"',
+        'wait',
+      ].join('\n'));
+      // Use the host group setup. Select the Linux shutdown path only inside
+      // the subprocess, and simulate either EPERM or an ineffective SIGKILL.
+      const launcher = Bun.spawn([process.execPath, '-e', `
+        import { launchBrowser } from ${JSON.stringify(join(import.meta.dir, 'browser-launcher.ts'))};
+        const result = await launchBrowser({ profileDir: ${JSON.stringify(profileDir)}, launchTimeoutMs: 1200 });
+        if (!result.ok) throw new Error(result.reason);
+        Object.defineProperty(process, 'platform', { value: 'linux', configurable: true });
+        const kill = process.kill;
+        process.kill = (pid, signal) => {
+          if (pid < 0 && signal === 'SIGKILL') {
+            if (${denied}) throw Object.assign(new Error('Denied'), { code: 'EPERM' });
+            return true;
+          }
+          return kill(pid, signal);
+        };
+        await Bun.write('ready', 'yes');
+        await Bun.sleep(6000);
+        await result.stop();
+      `], {
+        cwd: dir, stderr: 'pipe',
+        env: { HOME: dir, TMPDIR: dir, SLACKCLI_BROWSER: process.env.SLACKCLI_BROWSER, PATH: '/usr/bin:/bin' },
+      });
+      try {
+        for (let i = 0; i < 200 && !existsSync(join(dir, 'ready')); i++) await Bun.sleep(10);
+        expect(existsSync(join(dir, 'ready'))).toBe(true);
+        launcher.kill('SIGTERM');
+        expect(await launcher.exited).toBe(143);
+        expect(await new Response(launcher.stderr).text()).toContain('remains locked');
+        expect(process.kill(Number(await Bun.file(join(profileDir, 'helper')).text()), 0)).toBe(true);
+        expect(existsSync(profileDir + '.lock')).toBe(true);
+      } finally {
+        if (launcher.exitCode === null && !launcher.signalCode) launcher.kill();
+        await launcher.exited;
+        const file = Bun.file(join(profileDir, 'helper'));
+        if (await file.exists()) {
+          const helper = Number(await file.text());
+          if (Number.isSafeInteger(helper) && helper > 1) process.kill(helper, 'SIGKILL');
+        }
+      }
+    }, 10000);
+  }
+
+  it('stops its own helpers but leaves a process with a space-suffixed profile alive', async () => {
+    const profileDir = join(dir, 'a profile');
+    const executable = process.env.SLACKCLI_BROWSER!;
+    await writeFile(executable, [
+      '#!/bin/sh',
+      'sleep 15 &',
+      'echo $! > "${2#--user-data-dir=}/helper"',
+      'echo 1234 > "${2#--user-data-dir=}/DevToolsActivePort"',
+      'wait',
+    ].join('\n'));
+    const unrelated = Bun.spawn([process.execPath, '-e', 'setTimeout(() => {}, 15000)', '--',
+      '--user-data-dir=' + profileDir + ' backup']);
+    try {
+      const first = await launchBrowser({ profileDir, launchTimeoutMs: 1200 });
+      expect(first.ok).toBe(true);
+      if (!first.ok) return;
+      const helper = Number(await Bun.file(join(profileDir, 'helper')).text());
+      await first.stop();
+      await first.stop();
+      await Bun.sleep(100);
+      expect(unrelated.exitCode).toBeNull();
+      expect(unrelated.signalCode).toBeNull();
+      expect(process.kill(unrelated.pid, 0)).toBe(true);
+      expect(() => process.kill(helper, 0)).toThrow();
+    } finally {
+      unrelated.kill();
+      await unrelated.exited;
+    }
+  });
 
   it('records the browser, the profile, the launch flags and why it failed', async () => {
     const profileDir = join(dir, 'profile');
@@ -639,4 +755,173 @@ describe.skipIf(process.platform === 'win32')('launchBrowser logging', () => {
     expect(result.ok).toBe(false);
     expect(find('does not own')?.level).toBe('warning');
   });
+});
+
+it('only accepts a page WebSocket on the discovered loopback port', async () => {
+  const original = globalThis.fetch;
+  try {
+    for (const url of [
+      'ws://outside.example/devtools/page/ABC',
+      'ws://127.0.0.1:1235/devtools/page/ABC',
+      'ws://127.0.0.1:1234/devtools/page/ABC?private',
+    ]) {
+      globalThis.fetch = (async () => Response.json([{ type: 'page', webSocketDebuggerUrl: url }])) as unknown as typeof fetch;
+      expect(await findPageTarget(1234)).toBeNull();
+    }
+  } finally { globalThis.fetch = original; }
+});
+
+// Keep platform changes, signal handlers and built-in module mocks in a child.
+describe('browser profile lifecycle', () => {
+  let dir: string;
+  let profile: string;
+  beforeEach(async () => {
+    dir = await mkdtemp(join(tmpdir(), 'slackcli-lifecycle-'));
+    profile = join(dir, 'profile');
+  });
+  afterEach(async () => { await rm(dir, { recursive: true, force: true }); });
+
+  function run(script: string) {
+    return Bun.spawnSync([process.execPath, '-e', `
+      import { mock } from 'bun:test';
+      import * as processes from 'node:child_process';
+      import { join } from 'node:path';
+      const profile = ${JSON.stringify(profile)};
+      const launcher = ${JSON.stringify(join(import.meta.dir, 'browser-launcher.ts'))};
+      const options = { profileDir: profile, launchTimeoutMs: 500, fileExists: async () => true };
+      ${script}
+    `], {
+      cwd: dir,
+      env: {
+        HOME: dir, USERPROFILE: dir, TMPDIR: dir, BUN_RUNTIME_TRANSPILER_CACHE_PATH: '0',
+        SLACKCLI_BROWSER: join(dir, 'missing-browser'),
+      },
+    });
+  }
+
+  it('allows a retry after an asynchronous spawn error without a PID', () => {
+    const result = run(`
+      // Bypass the macOS Perl wrapper so spawn itself receives the missing path.
+      if (process.platform === 'darwin') Object.defineProperty(process, 'platform', { value: 'linux' });
+      const { launchBrowser } = await import(launcher);
+      for (let i = 0; i < 2; i++) console.log((await launchBrowser(options)).reason);
+    `);
+    expect(result.stderr.toString()).toBe('');
+    expect(result.stdout.toString().trim().split(/\r?\n/)).toEqual(['browser_not_found', 'browser_not_found']);
+    expect(existsSync(profile + '.lock')).toBe(false);
+  });
+
+  for (const scenario of ['success', 'denied', 'missing', 'throws', 'already exited', 'no exit']) {
+    it('checks Windows tree shutdown with a fake child and taskkill: ' + scenario, () => {
+      const result = run(`
+        import { EventEmitter } from 'node:events';
+        import { writeFileSync } from 'node:fs';
+        const scenario = ${JSON.stringify(scenario)};
+        const child = Object.assign(new EventEmitter(), { pid: 4294967295, exitCode: null, signalCode: null });
+        function exit() { child.exitCode = 0; child.emit('exit', 0); }
+        mock.module('node:child_process', () => ({
+          ...processes,
+          spawn() {
+            Object.defineProperty(process, 'platform', { value: 'win32' });
+            if (scenario === 'already exited') queueMicrotask(exit);
+            else writeFileSync(join(profile, 'DevToolsActivePort'), '1234');
+            return child;
+          },
+          spawnSync(command, args) {
+            console.log(command, ...args);
+            if (scenario !== 'no exit') exit(); // Even a failed taskkill can coincide with leader exit.
+            if (scenario === 'throws') throw new Error('taskkill failed');
+            if (scenario === 'missing') return { status: null, error: new Error('ENOENT') };
+            return { status: scenario === 'denied' ? 1 : 0 };
+          },
+        }));
+        const { launchBrowser, BrowserShutdownError } = await import(launcher);
+        // Exercise session shutdown too. A graceful CDP quit would lose the live tree root.
+        mock.module(launcher, () => ({
+          launchBrowser: () => launchBrowser(options),
+          waitForPageTarget: async () => 'fake',
+        }));
+        mock.module(${JSON.stringify(join(import.meta.dir, 'cdp-client.ts'))}, () => ({
+          connectCdpSocket: async () => ({}),
+          createCdpSession: () => ({ close() {}, async send(method) { console.log(method); exit(); } }),
+        }));
+        const { openBrowserSession } = await import(${JSON.stringify(join(import.meta.dir, 'browser-auth.ts'))});
+        try {
+          const browser = await openBrowserSession({ workspaceUrl: 'https://alpha.slack.com' });
+          if (browser.ok) await browser.stop();
+          console.log('released');
+        } catch (error) {
+          if (!(error instanceof BrowserShutdownError)) throw error;
+          console.log('retained');
+        }
+      `);
+      expect(result.stderr.toString()).toBe('');
+      const calls = scenario === 'already exited' ? [] : ['taskkill /pid 4294967295 /T /F'];
+      expect(result.stdout.toString().trim().split(/\r?\n/)).toEqual([
+        ...calls, scenario === 'success' ? 'released' : 'retained',
+      ]);
+      expect(existsSync(profile + '.lock')).toBe(scenario !== 'success');
+    });
+  }
+
+  for (const stage of ['launch reset', 'standalone reset', 'clear', 'sentinel']) {
+    it.skipIf(process.platform === 'win32')('defers SIGTERM during ' + stage + ' and never spawns', async () => {
+      const marker = join(profile, '.slackcli-browser-profile');
+      if (stage !== 'sentinel') {
+        await mkdir(profile);
+        await writeFile(marker, 'slackcli browser profile\nv1\n');
+        await writeFile(join(profile, 'stale'), 'dummy');
+      }
+      const result = run(`
+        import * as fs from 'node:fs/promises';
+        import { existsSync, writeFileSync } from 'node:fs';
+        const original = { ...fs };
+        const marker = ${JSON.stringify(marker)};
+        const stage = ${JSON.stringify(stage)};
+        async function interrupt() {
+          const delivered = new Promise(resolve => process.once('SIGTERM', resolve));
+          process.kill(process.pid, 'SIGTERM');
+          await delivered;
+          if (!existsSync(profile + '.lock')) throw new Error('Unlocked during mutation');
+          writeFileSync('deferred', 'yes');
+        }
+        mock.module('node:fs/promises', () => ({
+          ...original,
+          async rm(path, options) {
+            if (path === profile) {
+              await original.rm(marker);
+              await interrupt();
+            }
+            return original.rm(path, options);
+          },
+          async writeFile(path, data, options) {
+            if (path !== marker || stage !== 'sentinel') return original.writeFile(path, data, options);
+            await original.writeFile(path, data.slice(0, 3), options);
+            await interrupt();
+            await original.appendFile(path, data.slice(3));
+          },
+        }));
+        mock.module('node:child_process', () => ({
+          ...processes,
+          spawn() { writeFileSync('spawned', 'yes'); throw new Error('Unexpected spawn'); },
+          spawnSync() { throw new Error('Unexpected taskkill'); },
+        }));
+        const api = await import(launcher);
+        if (stage === 'standalone reset') await api.resetProfileIfStale(profile);
+        else if (stage === 'clear') await api.clearBrowserProfile(profile);
+        else await api.launchBrowser(options);
+      `);
+      expect(result.exitCode).toBe(143);
+      expect(existsSync(join(dir, 'deferred'))).toBe(true);
+      expect(existsSync(join(dir, 'spawned'))).toBe(false);
+      expect(existsSync(profile + '.lock')).toBe(false);
+      expect(existsSync(join(profile, 'stale'))).toBe(false);
+      if (stage === 'sentinel' || stage === 'launch reset') {
+        expect(await Bun.file(marker).text()).toBe(`slackcli browser profile\n${PROFILE_FORMAT}\n`);
+        expect(await clearBrowserProfile(profile)).toEqual({ cleared: true });
+      } else {
+        expect(existsSync(profile)).toBe(false);
+      }
+    });
+  }
 });

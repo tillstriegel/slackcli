@@ -50,7 +50,7 @@ async function build(): Promise<never> {
 
   const result = Bun.spawnSync(
     [
-      'bun',
+      process.execPath,
       'build',
       '--compile',
       '--minify',
@@ -62,6 +62,8 @@ async function build(): Promise<never> {
       '--format=esm',
       ...(hasTarget ? [] : ['--sourcemap']),
       ...extraArgs,
+      '--no-compile-autoload-dotenv',
+      '--no-compile-autoload-bunfig',
       '--define',
       `__APP_VERSION__=${JSON.stringify(version)}`,
       'src/index.ts',
