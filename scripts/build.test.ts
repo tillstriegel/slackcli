@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'bun:test';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import pkg from '../package.json';
 import { checkBunVersion, MIN_BUN_VERSION } from './build';
@@ -57,6 +59,46 @@ describe('scripts/build.ts', () => {
     expect(res.stdout.toString().trim()).toBe('imported');
     expect(res.exitCode).toBe(0);
   });
+
+  it.skipIf(checkBunVersion(Bun.version) !== null)('ignores dotenv and bunfig in the caller directory', async () => {
+    const home = await mkdtemp(join(tmpdir(), 'slackcli-build-'));
+    const cwd = join(home, 'untrusted');
+    const binary = join(home, process.platform === 'win32' ? 'slackcli.exe' : 'slackcli');
+    const env = { HOME: home, USERPROFILE: home, TMPDIR: home, PATH: process.env.PATH };
+    try {
+      await mkdir(cwd);
+      const build = Bun.spawnSync([process.execPath, script, '--outfile=' + binary], { env });
+      expect(build.exitCode).toBe(0);
+      // Logout warns about a profile override without ever launching a browser.
+      await writeFile(join(cwd, '.env'), 'SLACKCLI_BROWSER=./untrusted\nSLACKCLI_BROWSER_PROFILE=untrusted\nBUN_CONFIG_VERBOSE_FETCH=curl\n');
+      const logout = Bun.spawnSync([binary, 'auth', 'logout', '--keep-browser-session'], { cwd, env });
+      expect(logout.exitCode).toBe(0);
+      expect(logout.stderr.toString()).not.toContain('SLACKCLI_BROWSER_PROFILE');
+      // The lock prevents any browser launch, even on a developer machine.
+      await mkdir(join(home, '.config/slackcli/browser-profile.lock'), { recursive: true });
+      const args = [binary, 'auth', 'login-auto', '--workspace-url', 'https://team.slack.com'];
+      const login = Bun.spawnSync(args, { cwd, env });
+      expect(login.exitCode).toBe(1);
+      expect(login.stderr.toString()).toContain('locked');
+      const verbose = Bun.spawnSync(args, { cwd, env: { ...env, BUN_CONFIG_VERBOSE_FETCH: 'curl' } });
+      expect(verbose.exitCode).toBe(1);
+      expect(verbose.stderr.toString()).toContain('BUN_CONFIG_VERBOSE_FETCH');
+      const credentials = Bun.spawnSync([binary, 'auth', 'login-browser', '--tokens-stdin',
+        '--workspace-url', 'https://team.slack.com'], {
+        cwd, env: { ...env, BUN_CONFIG_VERBOSE_FETCH: 'curl' },
+        stdin: Buffer.from(JSON.stringify({ xoxc: 'xoxc-CANARY', xoxd: 'xoxd-CANARY' })),
+      });
+      expect(credentials.exitCode).toBe(1);
+      expect(credentials.stderr.toString()).toContain('BUN_CONFIG_VERBOSE_FETCH');
+      expect(credentials.stdout.toString() + credentials.stderr.toString()).not.toContain('CANARY');
+      await writeFile(join(cwd, 'bunfig.toml'), 'invalid [[!\n');
+      const version = Bun.spawnSync([binary, '--version'], { cwd, env });
+      expect(version.exitCode).toBe(0);
+      expect(version.stdout.toString().trim()).toBe(pkg.version);
+    } finally {
+      await rm(home, { recursive: true, force: true });
+    }
+  }, 30000);
 
   // Only an old Bun can reach the refusal; on a supported one this would run a full build.
   it.skipIf(checkBunVersion(Bun.version) === null)(

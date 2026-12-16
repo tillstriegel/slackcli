@@ -34,10 +34,53 @@ a promise of zero data egress. No real Slack account was used to test this fork.
 
 There are no telemetry sinks. Background GitHub checks, upstream self-update
 and explicit update checks are disabled without an environment override.
-`update` and `update check` give an offline explanation. `auth login-auto`
-refuses before browser launch, capture or profile creation: a regular browser
-and its SSO flow cannot guarantee no third-party traffic. Browser helper code
-remains tested but is not reachable through automatic CLI login.
+`update` and `update check` give an offline explanation.
+
+Compiled binaries ignore `.env` and `bunfig.toml` in the working directory.
+Run source commands only in a trusted directory. SlackCLI rejects
+`BUN_CONFIG_VERBOSE_FETCH` before capture and Slack requests because Bun
+can write credentials to standard error outside the CLI's logging controls.
+
+## Automatic browser login
+
+`slackcli auth login-auto --workspace-url https://team.slack.com` requires
+one explicit workspace origin. SlackCLI checks the origin and proxy environment
+before starting a dedicated browser. It opens the Slack web client, checks the
+document and location origins inside the same expression that reads storage,
+and accepts only one matching team record. It waits for the selected record
+and its session cookie together. Expired persistent cookies are ignored.
+Exactly one `d` cookie must apply to the
+workspace's `/api/auth.test` URL. API and file requests can use different
+Slack hosts and paths, so capture requires an unpartitioned domain cookie
+for `.slack.com` with path `/`. SlackCLI does not intercept requests or read
+their bodies.
+
+The Chrome DevTools Protocol (CDP) endpoint on loopback is unauthenticated.
+While the browser is open, a local process that can reach the port, including
+one running as your user, could control the browser or read session credentials.
+The profile lock does not prevent this access. Use a trusted machine and browser.
+
+SlackCLI closes the browser before verifying the credentials through
+the selected Slack workspace's HTTPS `auth.test` endpoint. Slack must return
+the selected origin and confirm any team ID found in storage. The same redirect,
+proxy and local file restrictions apply as for manual browser login. No
+captured credential is sent by SlackCLI to the browser vendor, an identity
+provider, analytics, a model or another external service.
+
+**The browser has its own network traffic.** It may contact its vendor, and
+Slack's sign-in flow may share information with your identity provider or other
+services. SlackCLI cannot guarantee browser-wide isolation. The browser may
+use the operating system's key store for its own data. SlackCLI retains the
+dedicated profile in `~/.config/slackcli/browser-profile/`, even if validation
+fails. Treat it as a live session. `auth logout` clears the local workspaces
+and owned browser profile. With `--keep-browser-session`, it still clears
+workspace credentials. Both modes exclude other workspace changes until
+the write finishes.
+Automatic login rejects custom browser profiles. Logout cannot clear sessions
+in custom directories used by older builds.
+
+The offline tests use synthetic credentials, a loopback browser fixture and
+simulated Slack API responses. They do not verify live Slack or SSO behavior.
 
 ## Local credentials
 

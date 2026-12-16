@@ -19,6 +19,11 @@ and injecting the version:
 --define __APP_VERSION__=<version from package.json>
 ```
 
+Every compiled build sets `--no-compile-autoload-dotenv` and
+`--no-compile-autoload-bunfig`. The binary must ignore configuration in
+the caller's working directory. When running from source, use a trusted
+checkout and working directory.
+
 A local (untargeted) build also gets `--sourcemap`; cross-compiled targets do
 not. The release workflow calls `bun build` directly with the same flags, so a
 change to them must land in both places.

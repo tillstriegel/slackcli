@@ -86,7 +86,7 @@ jobs:
         run: echo "VERSION=${GITHUB_REF#refs/tags/v}" >> $GITHUB_OUTPUT
 
       - name: Build binary
-        run: bun build --compile --minify --bytecode --splitting --format=esm --target=${{ matrix.target }} --define __APP_VERSION__='"${{ steps.version.outputs.VERSION }}"' src/index.ts --outfile dist/${{ matrix.artifact }}
+        run: bun build --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig --minify --bytecode --splitting --format=esm --target=${{ matrix.target }} --define __APP_VERSION__='"${{ steps.version.outputs.VERSION }}"' src/index.ts --outfile dist/${{ matrix.artifact }}
 
       - name: Ad-hoc sign macOS binary
         if: runner.os == 'macOS'

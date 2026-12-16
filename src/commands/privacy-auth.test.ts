@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, expect, it } from 'bun:test';
-import { mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readdir, rm, writeFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
 
@@ -22,6 +22,7 @@ beforeEach(async () => {
       return response;
     };
     globalThis.fetch = async (url) => {
+      writeFileSync(process.env.HOME + '/transport-called', 'yes');
       if (String(url) !== 'https://team.slack.com/api/auth.test') throw new Error('Unexpected network');
       return Response.json(response);
     };
@@ -29,7 +30,7 @@ beforeEach(async () => {
 });
 afterEach(async () => { await rm(home, { recursive: true, force: true }); });
 function run(args: string[], stdin: string = '') {
-  const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, TMPDIR: tmpdir(), BUN_RUNTIME_TRANSPILER_CACHE_PATH: '0', SLACKCLI_BROWSER: join(home, 'fake-browser'), SLACKCLI_BROWSER_PROFILE: join(home, 'profile') } ;
+  const env: NodeJS.ProcessEnv = { ...process.env, HOME: home, USERPROFILE: home, TMPDIR: tmpdir(), BUN_RUNTIME_TRANSPILER_CACHE_PATH: '0', SLACKCLI_BROWSER: join(home, 'fake-browser'), SLACKCLI_BROWSER_PROFILE: join(home, 'profile') } ;
   for (const name of ['CI', 'SLACKCLI_NO_UPDATE_NOTIFIER', 'SLACKCLI_LOG_LEVEL', 'SLACKCLI_LOG_DIR', 'BUN_OPTIONS', 'HTTP_PROXY', 'HTTPS_PROXY', 'ALL_PROXY', 'http_proxy', 'https_proxy', 'all_proxy']) delete env[name];
   return Bun.spawnSync([process.execPath, '--preload', guard, join(root, 'src/index.ts'), ...args], { cwd: root, env, stdin: Buffer.from(stdin) });
 }
@@ -42,6 +43,49 @@ function privateOutput(result: ReturnType<typeof run>) {
   }
   return output;
 }
+for (const source of ['env', 'dotenv']) {
+  it('rejects Bun fetch diagnostics from ' + source + ' before launch or transport', async () => {
+    const cwd = join(home, 'cwd');
+    await mkdir(cwd);
+    for (const value of ['curl', 'true', '1', 'unknown']) {
+      const env: NodeJS.ProcessEnv = {
+        HOME: home, TMPDIR: home, SLACKCLI_BROWSER: join(home, 'fake-browser'),
+        BUN_RUNTIME_TRANSPILER_CACHE_PATH: '0',
+      };
+      if (source === 'env') env.BUN_CONFIG_VERBOSE_FETCH = value;
+      else await writeFile(join(cwd, '.env'), 'BUN_CONFIG_VERBOSE_FETCH=' + value + '\n');
+      for (const [command, ...args] of [
+        ['login-browser', '--tokens-stdin', '--workspace-url', 'https://team.slack.com'],
+        ['login', '--token-stdin', '--workspace-name', 'Fake'],
+        ['login-auto', '--workspace-url', 'https://team.slack.com'],
+      ]) {
+        const result = Bun.spawnSync([process.execPath, '--preload', guard, join(root, 'src/index.ts'), 'auth', command, ...args], {
+          cwd, env, stdin: Buffer.from(command === 'login' ? standard : JSON.stringify({ xoxd, xoxc })),
+        });
+        expect(result.exitCode).toBe(1);
+        expect(privateOutput(result)).toContain('BUN_CONFIG_VERBOSE_FETCH');
+      }
+    }
+    expect(await readdir(home)).not.toContain('transport-called');
+    expect(await readdir(home)).not.toContain('auth-call.json');
+    expect(await readdir(home)).not.toContain('browser-launched');
+  }, 15000);
+}
+
+it('refuses manual login during a locked logout before verification', async () => {
+  await mkdir(join(home, '.config/slackcli/browser-profile.lock'), { recursive: true });
+  const results = [
+    run(['auth', 'login', '--token-stdin', '--workspace-name', 'Fake'], standard),
+    run(['auth', 'login-browser', '--tokens-stdin', '--workspace-url', 'https://team.slack.com'], JSON.stringify({ xoxd, xoxc })),
+  ];
+  for (const result of results) {
+    expect(result.exitCode).toBe(1);
+    expect(privateOutput(result)).toContain('locked');
+  }
+  expect(await readdir(home)).not.toContain('transport-called');
+  expect(await readdir(home)).not.toContain('auth-call.json');
+});
+
 it('parses cURL without displaying any credential values or prefixes', () => {
   const curl = `curl 'https://team.slack.com/api/auth.test' -b 'd=${xoxd}' --data-raw '{"token":"${xoxc}"}'`;
   const parsed = run(['auth', 'parse-curl'], curl);
@@ -57,7 +101,7 @@ it('authenticates both token types from stdin with no automatic logs', async () 
   expect(browser.exitCode).toBe(0); privateOutput(browser);
   const data = await Bun.file(join(home, '.config/slackcli/workspaces.json')).json();
   expect(Object.values(data.workspaces).map((c: any) => c.auth_type).sort()).toEqual(['browser', 'standard']);
-  expect((await readdir(home)).sort()).toEqual(['.config', 'auth-call.json', 'fake-browser', 'guard.ts']);
+  expect((await readdir(home)).sort()).toEqual(['.config', 'auth-call.json', 'fake-browser', 'guard.ts', 'transport-called']);
 });
 for (const prefix of ['xoxb', 'xoxp', 'xoxe.xoxb', 'xoxe.xoxp']) {
   for (const flag of ['--token-stdin', '--token']) {
@@ -82,7 +126,7 @@ it('does not echo secrets on auth, stdin or usage failures', () => {
     expect(result.exitCode).toBe(1); privateOutput(result);
   }
 });
-it('keeps automatic login and upstream update commands offline and side-effect free', async () => {
+it('keeps unscoped login and upstream update commands offline and side-effect free', async () => {
   for (const args of [['auth', 'login-auto'], ['update'], ['update', 'check'], ['--help'], ['--version'], ['auth', '--help']]) {
     const result = run(args);
     expect(result.exitCode).toBe(args[1] === 'login-auto' ? 1 : 0);

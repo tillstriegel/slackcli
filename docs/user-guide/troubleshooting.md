@@ -28,9 +28,8 @@ instead of the bare ID or name — see
 
 **Browser tokens**
 
-- They expire with your browser session. Refresh with
-  local stdin with `parse-curl` / `login-browser`
-  with fresh values.
+- Refresh expired browser sessions with `login-auto --workspace-url https://yourteam.slack.com`
+  or supply fresh credentials through local stdin.
 - The workspace URL must be `https://yourteam.slack.com`.
 
 ## `invalid_auth` or `not_authed`
@@ -48,12 +47,21 @@ in again refreshes the tokens in place and keeps your profile key and default.
 - For browser tokens: if you cannot open it in the Slack web UI, the CLI cannot
   either.
 
-## `auth login-auto` is disabled
+## `auth login-auto` cannot finish sign-in
 
-This privacy fork refuses automatic browser capture before launching anything.
-Use local stdin or an explicitly requested clipboard read as described in
-[authentication](authentication.md). Browser/SSO traffic cannot be guaranteed
-private by this CLI.
+Use one workspace origin such as `https://yourteam.slack.com`. Close other
+SlackCLI browser windows, omit `--headless` and finish SSO in the original
+tab. SlackCLI does not follow popups or switch tabs. If sign-in finished
+elsewhere, open `https://app.slack.com/client` in the original tab and
+check that the selected workspace loads there. If you need more time, add
+`--timeout 600`. If a session is ambiguous or your browser blocks DevTools,
+try [local stdin authentication](authentication.md).
+Unset `SLACKCLI_BROWSER_PROFILE`. Automatic login uses only the dedicated
+profile. A forced exit or unverified browser shutdown can leave a lock.
+Only after confirming that all workspace changes have finished and the
+browser and its helpers have exited, remove the empty
+`~/.config/slackcli/browser-profile.lock` directory and retry. Leave the
+browser profile itself in place.
 
 ## `auth parse-curl` cannot read the clipboard
 

@@ -7,6 +7,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+- Restore `auth login-auto` for one required `--workspace-url` in a dedicated browser. Require a matching Slack identity and a session cookie valid across Slack hosts. Use only the default dedicated profile, isolate browser cleanup and redact token-shaped metadata in `auth list`. Compiled builds ignore local dotenv and bunfig files. Reject Bun fetch diagnostics and relative browser overrides. Keep macOS launches in the login session, ignore expired persistent cookies and serialize all workspace changes. Handle interrupts through verification, finish profile changes before exiting, release the lock on failed spawn, check POSIX group and Windows tree shutdown, report navigation failures and reject oversized timeouts. Browser and SSO traffic can reach third parties. Upstream updates remain disabled. This local fork change has no upstream issue.
+
 ### Privacy fork (0.13.0-till.2)
 - Scope the retained browser capture helper to an explicitly selected workspace and trusted client origin; automatic browser login remains disabled.
 - Handle ambiguous session cookies and bounded CDP event dispatch without exposing raw protocol errors.

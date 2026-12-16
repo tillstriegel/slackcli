@@ -8,7 +8,7 @@ import type {
   SlackDraftListResponse,
   WorkspaceConfig,
 } from '../types/index.ts';
-import { assertNoSlackProxy, assertSlackMethod, canonicalWorkspaceOrigin, isSlackHost, slackFileUrl } from './slack-url-policy.ts';
+import { assertSafeSlackTransport, assertSlackMethod, canonicalWorkspaceOrigin, isSlackHost, slackFileUrl } from './slack-url-policy.ts';
 import { parseMrkdwn } from './mrkdwn.ts';
 import { extractSlackWorkspaceName } from './curl-parser.ts';
 import { RateLimiter, slackRateLimiter } from './rate-limiter.ts';
@@ -171,7 +171,7 @@ export class SlackClient {
     if (method === 'files.uploadV2' || method === 'files.upload') {
       throw new Error('Use uploadFileExternal instead of SDK file upload helpers');
     }
-    assertNoSlackProxy();
+    assertSafeSlackTransport();
     if (this.config.auth_type === 'browser') canonicalWorkspaceOrigin(this.config.workspace_url);
     if (this.config.auth_type === 'standard') {
       return this.rateLimiter.run(() => this.attempt(method, params, 1));
@@ -251,7 +251,7 @@ export class SlackClient {
       throw new Error('WebClient not initialized');
     }
 
-    assertNoSlackProxy();
+    assertSafeSlackTransport();
     try {
       const response = await this.webClient.apiCall(method, params);
       return response;
@@ -290,9 +290,10 @@ export class SlackClient {
     const encodedXoxdToken = encodeURIComponent(this.config.xoxd_token);
 
     let response: Response;
-    assertNoSlackProxy();
+    assertSafeSlackTransport();
     try {
       response = await fetch(url, {
+        verbose: false,
         method: 'POST',
         redirect: 'manual',
         headers: {
@@ -449,11 +450,12 @@ export class SlackClient {
     }
 
     const uploadUrl = slackFileUrl(uploadUrlResponse.upload_url);
-    assertNoSlackProxy();
+    assertSafeSlackTransport();
     const fileBytes = await readFile(filePath);
     const uploadStartedAt = performance.now();
-    assertNoSlackProxy();
+    assertSafeSlackTransport();
     const uploadResponse = await fetch(uploadUrl, {
+      verbose: false,
       redirect: 'manual',
       method: 'POST',
       headers: {
@@ -848,14 +850,15 @@ export class SlackClient {
   // response lets callers either buffer textual content or stream binary bytes.
   async fetchFile(url: string): Promise<Response> {
     let currentUrl = slackFileUrl(url, true);
-    assertNoSlackProxy();
+    assertSafeSlackTransport();
     const authHeaders = buildFileAuthHeaders(this.config);
 
     for (let redirects = 0; redirects <= MAX_FILE_REDIRECTS; redirects += 1) {
       // Decided per hop: credentials go only to Slack hosts, never to a
       // redirected download host, and come back if a later hop returns to Slack.
-      assertNoSlackProxy();
+      assertSafeSlackTransport();
       const response = await fetch(currentUrl, {
+        verbose: false,
         headers: isSlackHost(currentUrl) ? authHeaders : {},
         redirect: 'manual',
       });

@@ -8,7 +8,7 @@
 - TypeScript 5.x (installed as a dev dependency)
 - [pre-commit](https://pre-commit.com) — **required**, `brew install pre-commit`
   or `pip install pre-commit`
-- Automatic browser login is disabled in this privacy fork; helper tests use fake browser fixtures.
+- Automatic login needs a Chromium-family browser. Tests use a stand-in executable.
 
 ## First run
 
@@ -113,6 +113,6 @@ Full text: [CONTRIBUTING.md](../../CONTRIBUTING.md) and the constitution in
 
 Use a throwaway HOME and TMPDIR for development and CLI integration tests.
 Do not use real tokens, Keychain, clipboard or browser profiles. Source commands
-otherwise use the same config path as an installed binary. The updater and
-browser login are disabled regardless of runtime or environment. Logs are off
+otherwise use the same config path as an installed binary. The updater remains
+disabled. Use only synthetic fixtures for automatic login tests. Logs are off
 by default; tests that need logs opt in explicitly.

@@ -1,26 +1,28 @@
 /**
- * Retained for offline testing. Automatic login remains disabled.
  * Capture accepts one workspace. It does not restrict browser egress.
  */
 
-import { canonicalWorkspaceOrigin } from './slack-url-policy.ts';
+import type { AuthLock } from './auth-lock.ts';
+import { assertNoSlackProxy, canonicalWorkspaceOrigin, verboseFetchEnabled, VERBOSE_FETCH_ERROR } from './slack-url-policy.ts';
 import { getLogger } from '@logtape/logtape';
 import { connectCdpSocket, createCdpSession, type CdpSession } from './cdp-client.ts';
 import {
   launchBrowser,
   waitForPageTarget,
   type BrowserLaunchFailure,
-  type LaunchOptions,
 } from './browser-launcher.ts';
 
 const logger = getLogger(['slackcli', 'browser-auth']);
 
 export type CaptureFailure =
   | 'invalid_workspace'
+  | 'invalid_timeout'
+  | 'navigation_failed'
   | 'ambiguous_workspace'
   | 'devtools_unreachable'
   | 'capture_timeout'
   | 'browser_closed'
+  | 'verbose_fetch'
   | 'no_cookie';
 
 export interface CapturedWorkspace {
@@ -36,7 +38,7 @@ export type CaptureResult =
 
 type CaptureFailureResult = Extract<CaptureResult, { ok: false }>;
 
-// Keep this ASCII-only check identical in the host and the page. Case folding
+// Require a bare ASCII origin from callers. Case folding
 // or URL parsing first can turn a non-ASCII input into an allowed hostname.
 const RAW_WORKSPACE_URL = /^https:\/\/[a-z0-9-]{1,63}(?:\.enterprise)?\.slack\.com(?::443)?\/?$/i;
 
@@ -46,7 +48,7 @@ const SERVICE_ORIGINS = new Set([
   'api', 'enterprise', 'files', 'files-edge', 'hooks', 'join', 'status', 'uploads', 'www',
 ].map(name => `https://${name}.slack.com`));
 
-function captureOrigin(value: unknown): string | null {
+export function captureOrigin(value: unknown): string | null {
   if (typeof value !== 'string') return null;
   if (!RAW_WORKSPACE_URL.test(value)) return null;
   try {
@@ -63,39 +65,59 @@ export function isSlackWorkspaceUrl(candidate: string): boolean {
 
 export const SLACK_CLIENT_URL = 'https://app.slack.com/client';
 
-// Count scoped candidates before decoding. An invalid value must never
-// cause a second cookie to win by default.
-export function extractXoxdFromCookies(
-  cookies: Array<{ name?: string; domain?: string; hostOnly?: boolean; value?: string }>,
-  workspaceUrl: string
-): string | null {
+interface SessionCookie {
+  name?: string;
+  domain?: string;
+  hostOnly?: boolean;
+  path?: string;
+  session?: boolean;
+  expires?: number;
+  partitionKey?: unknown;
+  partitionKeyOpaque?: boolean;
+  value?: string;
+}
+
+// Absent and expired cookies are pending. Never wait out a conflicting cookie.
+function sessionCookie(cookies: SessionCookie[], workspaceUrl: string): string | null | undefined {
   const origin = captureOrigin(workspaceUrl);
-  if (!origin) return null;
+  if (!origin || !Array.isArray(cookies)) return null;
   const host = new URL(origin).hostname;
-  if (!Array.isArray(cookies)) return null;
   let value: string | undefined;
   for (const cookie of cookies) {
     if (cookie?.name !== 'd') continue;
-    // Check ASCII before case folding, just as for workspace URLs.
     if (typeof cookie.domain !== 'string' || !/^\.?[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*$/.test(cookie.domain)) return null;
     if (cookie.hostOnly !== undefined && typeof cookie.hostOnly !== 'boolean') return null;
-
-    // CDP marks domain cookies with a leading dot. Some sources specify hostOnly directly.
     const hostOnly = cookie.hostOnly ?? !cookie.domain.startsWith('.');
     const domain = cookie.domain.toLowerCase().replace(/^\./, '');
     if (domain !== 'slack.com' && !domain.endsWith('.slack.com')) continue;
-    if (domain !== host && (hostOnly || !host.endsWith(`.${domain}`))) continue;
-    if (value !== undefined || typeof cookie.value !== 'string') return null;
+    if (domain !== host && (hostOnly || !host.endsWith('.' + domain))) continue;
+
+    // CDP uses Unix seconds for persistent cookies and -1 for session cookies.
+    const { session, expires } = cookie;
+    if (session !== undefined && typeof session !== 'boolean') return null;
+    if (expires !== undefined && !Number.isFinite(expires)) return null;
+    if (session === false && expires === undefined) return null;
+    const isSession = session ?? expires === -1;
+    if (!isSession && expires !== undefined && expires <= Date.now() / 1000) continue;
+
+    // File requests can use other Slack hosts and paths. Stored browser
+    // credentials have no way to enforce a narrower or partitioned scope.
+    if (domain !== 'slack.com' || hostOnly || cookie.path !== '/' ||
+        cookie.partitionKey !== undefined || cookie.partitionKeyOpaque ||
+        value !== undefined || typeof cookie.value !== 'string') return null;
     value = cookie.value;
   }
-  if (!value) return null;
+  if (value === undefined) return undefined;
   try {
     const decoded = decodeURIComponent(value);
-    // Require a payload before any padding. This checks syntax only.
     return /^xoxd-[A-Za-z0-9+/_-][A-Za-z0-9+/_=-]*$/.test(decoded) ? decoded : null;
   } catch {
     return null;
   }
+}
+
+export function extractXoxdFromCookies(cookies: SessionCookie[], workspaceUrl: string): string | null {
+  return sessionCookie(cookies, workspaceUrl) ?? null;
 }
 
 export interface CaptureOptions {
@@ -116,6 +138,13 @@ const defaultSleep = (ms: number): Promise<void> =>
 
 const POLL_INTERVAL_MS = 500;
 
+// Bun clamps larger delays to one millisecond.
+export const MAX_CAPTURE_TIMEOUT_MS = 2_147_483_647;
+
+export function validCaptureTimeout(ms: number): boolean {
+  return Number.isSafeInteger(ms) && ms > 0 && ms <= MAX_CAPTURE_TIMEOUT_MS;
+}
+
 // Do not enable network events or infer credentials from request bodies.
 // The attached session can deliver traffic from unrelated documents.
 export async function captureSlackTokens(
@@ -130,7 +159,13 @@ export async function captureSlackTokens(
       message: 'Select one HTTPS Slack workspace origin before capture.',
     });
   }
+  if (verboseFetchEnabled()) {
+    return { ok: false, reason: 'verbose_fetch', message: VERBOSE_FETCH_ERROR };
+  }
   const timeoutMs = options.timeoutMs ?? 5 * 60 * 1000;
+  if (!validCaptureTimeout(timeoutMs)) {
+    return logFailure({ ok: false, reason: 'invalid_timeout', message: 'Invalid sign-in timeout.' });
+  }
   const sleep = options.sleep ?? defaultSleep;
   const now = options.now ?? (() => Date.now());
   const onProgress = options.onProgress ?? (() => {});
@@ -140,16 +175,37 @@ export async function captureSlackTokens(
     headless: Boolean(options.headless),
   });
 
-  const setupFailure = await startCapture(session);
-  if (setupFailure) return logFailure(setupFailure);
-
-  onProgress('Waiting for Slack sign-in in the browser window…');
-
+  // The CDP client's own timeout can exceed the remaining sign-in budget.
   const deadline = now() + timeoutMs;
-  let local: CapturedWorkspace | 'ambiguous_workspace' | null = null;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const expired = new Promise<'expired'>(resolve => {
+    timer = setTimeout(() => resolve('expired'), timeoutMs);
+  });
+  try {
+    const setupFailure = await Promise.race([startCapture(session), expired]);
+    if (setupFailure === 'expired') return logFailure(captureTimeout(options.headless));
+    if (setupFailure) return logFailure(setupFailure);
+    onProgress('Waiting for Slack sign-in in the browser window…');
+    return await pollForSession(session, workspaceUrl, options.headless, deadline, now, sleep, expired);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function pollForSession(
+  session: CdpSession,
+  workspaceUrl: string,
+  headless: boolean | undefined,
+  deadline: number,
+  now: () => number,
+  sleep: (ms: number) => Promise<void>,
+  expired: Promise<'expired'>
+): Promise<CaptureResult> {
+  let sawWorkspace = false;
   let probeFailures = 0;
   while (now() < deadline) {
-    local = await readWorkspaceFromLocalStorage(session, workspaceUrl);
+    const local = await Promise.race([readWorkspaceFromLocalStorage(session, workspaceUrl), expired]);
+    if (local === 'expired') break;
     if (local === 'ambiguous_workspace') {
       return logFailure({
         ok: false,
@@ -157,8 +213,18 @@ export async function captureSlackTokens(
         message: 'Multiple records match the selected workspace.',
       });
     }
-    if (local) break;
-    if (await sessionAlive(session)) {
+    if (local) {
+      sawWorkspace = true;
+      const xoxd = await Promise.race([readSessionCookie(session, workspaceUrl), expired]);
+      if (xoxd === 'expired' || xoxd === null || now() >= deadline) break;
+      if (xoxd) {
+        logger.info('Token capture succeeded', { workspaces: 1 });
+        return { ok: true, xoxd, workspaces: [local] };
+      }
+    }
+    const alive = await Promise.race([sessionAlive(session), expired]);
+    if (alive === 'expired') break;
+    if (alive) {
       probeFailures = 0;
     } else if (++probeFailures >= LIVENESS_FAILURES_BEFORE_DEAD) {
       return logFailure({
@@ -167,25 +233,17 @@ export async function captureSlackTokens(
         message: 'The browser was closed before sign-in completed.',
       });
     }
-    await sleep(POLL_INTERVAL_MS);
+    const remaining = deadline - now();
+    if (remaining <= 0) break;
+    await sleep(Math.min(POLL_INTERVAL_MS, remaining));
   }
 
-  if (!local) return logFailure(captureTimeout(options.headless));
-  onProgress('Session detected — reading tokens…');
-
-  const xoxd = await readSessionCookie(session, workspaceUrl);
-  if (!xoxd) {
-    return logFailure({
-      ok: false,
-      reason: 'no_cookie',
-      message:
-        'Signed-in session found, but the `d` session cookie was not readable.\n' +
-        '   Try again, or fall back to: slackcli auth parse-curl --login',
-    });
-  }
-
-  logger.info('Token capture succeeded', { workspaces: 1 });
-  return { ok: true, xoxd, workspaces: [local] };
+  if (!sawWorkspace) return logFailure(captureTimeout(headless));
+  return logFailure({
+    ok: false,
+    reason: 'no_cookie',
+    message: 'Could not verify a single Slack session cookie valid for all Slack hosts and paths.',
+  });
 }
 
 /** Record a capture failure's typed reason; the message is guidance, not data. */
@@ -197,7 +255,11 @@ function logFailure(result: CaptureFailureResult): CaptureResult {
 async function startCapture(session: CdpSession): Promise<CaptureFailureResult | null> {
   try {
     await session.send('Runtime.enable');
-    await session.send('Page.navigate', { url: SLACK_CLIENT_URL });
+    const navigation = await session.send<{ errorText?: string }>('Page.navigate', { url: SLACK_CLIENT_URL });
+    if (navigation?.errorText) {
+      // The browser can include sensitive URL details in errorText.
+      return { ok: false, reason: 'navigation_failed', message: 'Could not open the Slack web client.' };
+    }
     return null;
   } catch {
     return {
@@ -225,11 +287,11 @@ function captureTimeout(headless: boolean | undefined): CaptureFailureResult {
 }
 
 /** Never fall back to dumping the entire browser cookie store. */
-async function readSessionCookie(session: CdpSession, workspaceUrl: string): Promise<string | null> {
+async function readSessionCookie(session: CdpSession, workspaceUrl: string): Promise<string | null | undefined> {
   try {
     // CDP filters by path. A root query would miss competing API cookies.
     const result = await session.send('Network.getCookies', { urls: [`${workspaceUrl}/api/auth.test`] });
-    const found = extractXoxdFromCookies(result.cookies ?? [], workspaceUrl);
+    const found = sessionCookie(result.cookies, workspaceUrl);
     logger.debug('Session cookie {outcome}', {
       method: 'Network.getCookies',
       outcome: found ? 'found' : 'not found',
@@ -240,6 +302,11 @@ async function readSessionCookie(session: CdpSession, workspaceUrl: string): Pro
     return null;
   }
 }
+
+// Storage may include a workspace path. Validate the literal authority
+// before case folding and never return the path to the host.
+const STORAGE_URL = /^(https:\/\/[a-z0-9-]{1,63}(?:\.enterprise)?\.slack\.com)(?::443)?(?:\/[a-z0-9_~-]+)*\/?$/i;
+const STORAGE_DOMAIN = /^[a-z0-9-]{1,63}(?:\.enterprise)?$/i;
 
 // Check both the document's security origin and its URL in the same synchronous
 // evaluation as getItem. A separate origin probe can race with navigation.
@@ -253,25 +320,27 @@ function workspaceExpression(workspaceUrl: string): string {
       const teams = JSON.parse(localStorage.getItem('localConfig_v2'))?.teams;
       if (!teams || typeof teams !== 'object') return null;
       let match = null;
-      for (const team of Object.values(teams)) {
+      for (const [key, team] of Object.entries(teams)) {
         if (!team || typeof team !== 'object') continue;
         let url = team.url;
         if ((url === undefined || url === '') && typeof team.domain === 'string') {
+          if (!${STORAGE_DOMAIN}.test(team.domain)) continue;
           url = 'https://' + team.domain + '.slack.com';
         }
-        if (typeof url !== 'string' || !${RAW_WORKSPACE_URL}.test(url)) continue;
-        const lower = url.toLowerCase();
-        if (lower !== target && lower !== target + '/' &&
-            lower !== target + ':443' && lower !== target + ':443/') continue;
+        if (typeof url !== 'string') continue;
+        const origin = ${STORAGE_URL}.exec(url)?.[1];
+        if (!origin || origin.toLowerCase() !== target) continue;
         if (match) return 'ambiguous_workspace';
-        match = { url, team };
+        const keyedId = /^T[A-Z0-9]+$/.test(key) ? key : undefined;
+        const id = typeof team.id === 'string' ? team.id : keyedId;
+        if (keyedId && keyedId !== id) return 'ambiguous_workspace';
+        match = { team, id };
       }
       if (!match) return null;
-      const { url, team } = match;
+      const { team, id } = match;
       if (typeof team.token !== 'string' || !/^xoxc-[a-zA-Z0-9-]+$/.test(team.token)) return null;
       return {
-        url, token: team.token,
-        id: typeof team.id === 'string' ? team.id : undefined,
+        url: target, token: team.token, id,
         name: typeof team.name === 'string' ? team.name : undefined,
       };
     } catch {}
@@ -329,10 +398,10 @@ async function sessionAlive(session: CdpSession): Promise<boolean> {
   }
 }
 
-export type BrowserSessionFailure = BrowserLaunchFailure | 'devtools_unreachable';
+export type BrowserSessionFailure = BrowserLaunchFailure | 'verbose_fetch' | 'invalid_workspace' | 'proxy' | 'devtools_unreachable';
 
 export type BrowserSessionResult =
-  | { ok: true; session: CdpSession; stop: () => Promise<void> }
+  | { ok: true; session: CdpSession; lock: AuthLock; closeBrowser: () => Promise<void>; stop: () => Promise<void> }
   | { ok: false; reason: BrowserSessionFailure; message: string };
 
 /**
@@ -343,29 +412,25 @@ export type BrowserSessionResult =
  * here must never strand a window on the user's desktop.
  */
 export async function openBrowserSession(
-  options: LaunchOptions = {}
+  options: Pick<CaptureOptions, 'workspaceUrl' | 'headless'>
 ): Promise<BrowserSessionResult> {
-  const launched = await launchBrowser(options);
+  if (!captureOrigin(options?.workspaceUrl)) {
+    return { ok: false, reason: 'invalid_workspace', message: 'Select one HTTPS Slack workspace origin.' };
+  }
+  if (verboseFetchEnabled()) {
+    return { ok: false, reason: 'verbose_fetch', message: VERBOSE_FETCH_ERROR };
+  }
+  try {
+    assertNoSlackProxy();
+  } catch {
+    return { ok: false, reason: 'proxy', message: 'Unset proxy environment variables before automatic login.' };
+  }
+  const launched = await launchBrowser({ headless: options.headless, startUrl: SLACK_CLIENT_URL });
   if (!launched.ok) return launched;
 
-  const wsUrl = await waitForPageTarget(launched.port);
-  if (!wsUrl) {
-    logger.warn('No page target on DevTools port {port}', {
-      port: launched.port,
-      reason: 'devtools_unreachable',
-    });
-    await launched.stop();
-    return {
-      ok: false,
-      reason: 'devtools_unreachable',
-      message: 'The browser started but exposed no page to attach to.',
-    };
-  }
-
-  // Captured before the closures below so the narrowed type survives.
-  const stopBrowser = launched.stop;
-
   try {
+    const wsUrl = await waitForPageTarget(launched.port);
+    if (!wsUrl) throw new Error('No page target');
     const socket = await connectCdpSocket(wsUrl);
     const session = createCdpSession(socket);
 
@@ -374,29 +439,34 @@ export async function openBrowserSession(
     // exactly when a user interrupts, so covering only this point would leave
     // the common case orphaning a signed-in browser.
     let stopped = false;
-    const stop = async (): Promise<void> => {
+    const closeBrowser = async (): Promise<void> => {
       if (stopped) return;
       stopped = true;
 
-      // Ask Chrome to quit itself before resorting to signals. Only the browser
+      // On POSIX, ask Chrome to quit before resorting to signals. Only the browser
       // can reap its own renderer/GPU/utility helpers and release the profile
       // locks — signalling the parent leaves the helpers orphaned, and killing
       // them outright leaves the profile in a state Chrome refuses to reopen.
-      // Best effort: if it does not oblige, `stopBrowser` still escalates.
+      // Best effort: if it does not oblige, the launcher still escalates.
+      let timer: ReturnType<typeof setTimeout> | undefined;
       try {
+        // Windows taskkill /T needs the live browser PID to identify its helpers.
+        if (process.platform === 'win32') return;
         await Promise.race([
           session.send('Browser.close'),
-          new Promise((resolve) => setTimeout(resolve, 5_000)),
+          new Promise((resolve) => { timer = setTimeout(resolve, 5_000); }),
         ]);
       } catch {
         // Browser already gone, or the command is unavailable.
+      } finally {
+        clearTimeout(timer);
+        session.close();
+        await launched.closeBrowser();
       }
-
-      session.close();
-      await stopBrowser();
     };
 
-    return { ok: true, session, stop };
+    const stop = () => closeBrowser().finally(launched.stop);
+    return { ok: true, session, lock: launched.lock, closeBrowser, stop };
   } catch {
     logger.warn('Could not attach to the browser', {
       reason: 'devtools_unreachable',

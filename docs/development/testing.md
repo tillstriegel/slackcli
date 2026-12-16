@@ -124,8 +124,24 @@ creating sockets; it does not test real TLS, DNS or live Slack behavior.
 `privacy-auth.test.ts` tests real CLI stdin/output against intercepted network;
 `workspace-security.test.ts` tests modes and linked-path rejection. Explicit log
 tests opt in. No real Slack, Keychain, clipboard or browser profile is used.
-The removed updater/capture orchestration is replaced by offline refusal tests;
-retained browser helper tests use fake transports. `browser-auth.test.ts`
+Update commands are tested offline. On POSIX, `login-auto.test.ts` runs the CLI
+against a child process serving fake DevTools over loopback HTTP and WebSocket.
+A Bun preload intercepts the HTTPS fetch boundary and checks the exact Slack
+URL, form, cookie and redirect policy. It never forwards Slack requests.
+The suite checks browser shutdown, interruption, cookie scope, identity,
+logout during verification, navigation errors, timer bounds, output redaction
+and file modes. Paused writes test both logout modes against concurrent
+workspace changes. The migration test replaces Keychain deletion with a stub.
+Signal tests interrupt verification and check that a surviving helper keeps
+the profile locked. On macOS, the Linux shutdown test starts a private macOS
+group before selecting the Linux code path in a subprocess. A compiled CLI test runs in a directory with hostile dotenv
+and bunfig files. Subprocess tests reject verbose fetch diagnostics from
+the environment and dotenv before any credential request. On macOS, a
+stand-in checks process group and session IDs without Keychain access.
+Launcher tests
+use dummy directories and processes to check traversal, exclusive profile
+ownership and cleanup when an unrelated process has a similar argument.
+Run it with outbound networking denied except for loopback. `browser-auth.test.ts`
 evaluates the storage expression in synthetic JavaScript contexts and changes
 the document origin between evaluations to test navigation races. Synthetic
 requests use body getters to detect any read, including when the declared

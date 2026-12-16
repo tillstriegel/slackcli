@@ -55,9 +55,10 @@ They hold no Slack API knowledge.
 | `slack-url-policy.ts` | Shared HTTPS Slack origin, file host, method and proxy policy. |
 | `credential-input.ts` | Standard and browser token parsing from local noninteractive stdin. |
 | `auth.ts` | Login orchestration; returns a configured `SlackClient`. The only place that decides a token is valid. |
+| `auth-lock.ts` | Private config directory, exclusive workspace and browser profile lock, signal handling during verification and writes. |
 | `workspaces.ts` | Multi-workspace persistence, profile-key derivation and resolution. |
 | `secret-store.ts` | Credential storage seam: the `SecretStore` interface, the inline `FileSecretStore` and read/delete-only macOS `MacOSKeychainSecretStore` backend, `RoutingSecretStore`, and helpers that split a config into metadata and secrets. |
-| `browser-auth.ts` | Retained single-workspace capture helper. Automatic login is disabled. |
+| `browser-auth.ts` | Dedicated browser session and origin-checked, single-workspace capture. |
 | `browser-launcher.ts` | Finds and launches a local Chromium-family browser; owns the profile directory. |
 | `cdp-client.ts` | Minimal Chrome DevTools Protocol client over Bun's WebSocket. |
 | `curl-parser.ts` | Extracts tokens from a DevTools cURL command. |
