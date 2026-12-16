@@ -11,9 +11,12 @@ import { addWorkspace, getWorkspace } from './workspaces.ts';
 import type {
   StandardAuthConfig,
   BrowserAuthConfig,
+  DbdDownloadScope,
   WorkspaceConfig,
   SecretBackend,
 } from '../types/index.ts';
+import { sanitizeUserAgent } from './user-agent.ts';
+import { redactDiagnostic } from './log-redaction.ts';
 import { extractSlackWorkspaceName } from './curl-parser.ts';
 
 const logger = getLogger(['slackcli', 'auth']);
@@ -95,23 +98,30 @@ export async function authenticateBrowser(
   workspaceUrl: string,
   workspaceName?: string,
   profile?: string,
-  secretBackend: SecretBackend = 'file'
+  secretBackend: SecretBackend = 'file',
+  userAgent?: string,
+  dbd?: string,
+  dbdDownloadScope?: DbdDownloadScope,
 ): Promise<AuthResult> {
   const origin = canonicalWorkspaceOrigin(workspaceUrl);
   assertSafeSlackTransport();
-  return withAuthLock(lock => loginBrowser(lock, xoxdToken, xoxcToken, origin, workspaceName, profile, secretBackend));
+  return withAuthLock(lock => loginBrowser(lock, xoxdToken, xoxcToken, origin, workspaceName, profile,
+    secretBackend, { userAgent, dbd, dbdDownloadScope }));
 }
 
 // Automatic login already holds the profile lock through verification and save.
 async function loginBrowser(
   lock: AuthLock,
   xoxdToken: string, xoxcToken: string, workspaceUrl: string, workspaceName: string | undefined,
-  profile: string | undefined, secretBackend: SecretBackend, expectedTeam?: { id?: string }
+  profile: string | undefined, secretBackend: SecretBackend,
+  session: { userAgent?: string; dbd?: string; dbdDownloadScope?: DbdDownloadScope },
+  expectedTeam?: { id?: string }
 ): Promise<AuthResult> {
   // Extract workspace name from URL if not provided
   const defaultName = extractSlackWorkspaceName(workspaceUrl);
 
-  // Create a temporary config to test the tokens
+  const userAgent = sanitizeUserAgent(session.userAgent);
+  // Verify with the same browser headers that subsequent requests will use.
   const tempConfig: BrowserAuthConfig = {
     workspace_id: 'temp',
     workspace_name: workspaceName || defaultName,
@@ -119,6 +129,8 @@ async function loginBrowser(
     auth_type: 'browser',
     xoxd_token: xoxdToken,
     xoxc_token: xoxcToken,
+    ...(userAgent ? { user_agent: userAgent } : {}),
+    ...(session.dbd !== undefined ? { dbd_cookie: session.dbd, dbd_download_scope: session.dbdDownloadScope } : {}),
   };
 
   const client = new SlackClient(tempConfig);
@@ -151,7 +163,12 @@ async function loginBrowser(
     return { config, profileKey };
   } catch (error: any) {
     logAuthFailed(tempConfig.auth_type, error);
-    throw new Error(`Authentication failed: ${error.message}`);
+    // A server or transport error can reflect a header without its name.
+    let message = error instanceof Error ? error.message : 'Browser login failed';
+    if ([session.dbd, userAgent].some(value => value && message.includes(value))) {
+      message = 'Browser login failed';
+    }
+    throw new Error(`Authentication failed: ${redactDiagnostic(message)}`);
   }
 }
 
@@ -195,7 +212,9 @@ export async function authenticateAuto(options: AutoLoginOptions): Promise<void>
         throw new AutoLoginError('workspace_mismatch', 'Could not identify one matching workspace.');
       }
       try {
-        await loginBrowser(browser.lock, capture.xoxd, team.xoxc, workspaceUrl, undefined, undefined, 'file', { id: team.teamId });
+        await loginBrowser(browser.lock, capture.xoxd, team.xoxc, workspaceUrl, undefined, undefined, 'file',
+          { userAgent: capture.userAgent, dbd: team.dbd, dbdDownloadScope: team.dbdDownloadScope },
+          { id: team.teamId });
       } catch {
         throw new AutoLoginError('authentication_failed', 'Could not verify or save the selected Slack workspace.');
       }

@@ -43,7 +43,12 @@ export interface BrowserAuthConfig {
   auth_type: 'browser';
   xoxd_token: string;
   xoxc_token: string;
+  dbd_cookie?: string;
+  dbd_download_scope?: DbdDownloadScope;
+  user_agent?: string;
 }
+
+export type DbdDownloadScope = 'api' | 'workspace' | 'files';
 
 export type WorkspaceConfig = StandardAuthConfig | BrowserAuthConfig;
 
@@ -51,7 +56,7 @@ export type WorkspaceConfig = StandardAuthConfig | BrowserAuthConfig;
 // resolved through a SecretStore (src/lib/secret-store.ts), never through this.
 export type WorkspaceMetadata =
   | Omit<StandardAuthConfig, 'token'>
-  | Omit<BrowserAuthConfig, 'xoxc_token' | 'xoxd_token'>;
+  | Omit<BrowserAuthConfig, 'xoxc_token' | 'xoxd_token' | 'dbd_cookie' | 'dbd_download_scope'>;
 
 export interface WorkspacesData {
   default_workspace?: string;

@@ -76,7 +76,11 @@ async function loginWithParsedTokens(parsed: ParsedCurlResult, secretBackend: Se
       parsed.workspaceUrl,
       parsed.workspaceName,
       undefined,
-      secretBackend
+      secretBackend,
+      parsed.userAgent,
+      parsed.dbd,
+      // A pasted Cookie header has no download domain or path.
+      parsed.dbd === undefined ? undefined : 'api'
     );
     spinner.succeed('Authentication successful!');
     success(`Authenticated as workspace: ${config.workspace_name}`);

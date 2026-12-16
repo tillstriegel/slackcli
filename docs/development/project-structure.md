@@ -61,7 +61,8 @@ They hold no Slack API knowledge.
 | `browser-auth.ts` | Dedicated browser session and origin-checked, single-workspace capture. |
 | `browser-launcher.ts` | Finds and launches a local Chromium-family browser; owns the profile directory. |
 | `cdp-client.ts` | Minimal Chrome DevTools Protocol client over Bun's WebSocket. |
-| `curl-parser.ts` | Extracts tokens from a DevTools cURL command. |
+| `curl-parser.ts` | Extracts tokens, the optional `dbd` cookie and User-Agent from a DevTools cURL command. |
+| `user-agent.ts` | Validates browser User-Agents and supplies the fallback for API and file requests. |
 | `curl-input.ts` | Resolves `auth parse-curl`'s input source (argument → `--from-clipboard` → piped stdin → interactive prompt) into a typed result; clipboard, stdin and TTY are injectable for tests. |
 | `slack-url-parser.ts` | Slack URL / permalink / timestamp normalisation. |
 | `mrkdwn.ts` | Slack mrkdwn → `rich_text` blocks (drafts). |

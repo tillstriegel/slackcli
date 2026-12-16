@@ -2,6 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'bun:test';
 import chalk from 'chalk';
 import {
   formatChannelList,
+  formatWorkspace,
   formatSavedItems,
   warning,
   formatSearchMessages,
@@ -558,6 +559,15 @@ describe('formatter output with colour enabled', () => {
   const gray = sgr(90, 39);
   const green = sgr(32, 39);
   const red = sgr(31, 39);
+
+  it('redacts styled workspace and profile names, escaped whitespace and JSON cookies', () => {
+    const output = formatWorkspace({
+      workspace_id: 'T1', auth_type: 'standard', token: 'xoxb-test', token_type: 'bot',
+      workspace_name: 'dbd=CANARY; \\ndbd=CANARY; \\tdbd=CANARY; \\rdbd=CANARY; \x1b[31mdbd=CANARY\x1b[0m',
+    }, false, 'dbd=CANARY; {"dbd": "CANARY", "dbd_cookie": "files CANARY"}');
+    expect(output).not.toContain('CANARY');
+    expect(output).toContain('ID: T1');
+  });
 
   const users = new Map<string, SlackUser>([
     ['U1', { id: 'U1', name: 'alice', real_name: 'Alice' }],

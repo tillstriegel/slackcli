@@ -2,6 +2,9 @@
  * Capture accepts one workspace. It does not restrict browser egress.
  */
 
+import type { DbdDownloadScope } from '../types/index.ts';
+import { isDbdCookieValue } from './curl-parser.ts';
+import { sanitizeUserAgent } from './user-agent.ts';
 import type { AuthLock } from './auth-lock.ts';
 import { assertNoSlackProxy, canonicalWorkspaceOrigin, verboseFetchEnabled, VERBOSE_FETCH_ERROR } from './slack-url-policy.ts';
 import { getLogger } from '@logtape/logtape';
@@ -25,7 +28,12 @@ export type CaptureFailure =
   | 'verbose_fetch'
   | 'no_cookie';
 
-export interface CapturedWorkspace {
+interface WorkspaceCookie {
+  dbd?: string;
+  dbdDownloadScope?: DbdDownloadScope;
+}
+
+export interface CapturedWorkspace extends WorkspaceCookie {
   workspaceUrl: string;
   xoxc: string;
   teamId?: string;
@@ -33,7 +41,7 @@ export interface CapturedWorkspace {
 }
 
 export type CaptureResult =
-  | { ok: true; xoxd: string; workspaces: [CapturedWorkspace] }
+  | { ok: true; xoxd: string; userAgent?: string; workspaces: [CapturedWorkspace] }
   | { ok: false; reason: CaptureFailure; message: string };
 
 type CaptureFailureResult = Extract<CaptureResult, { ok: false }>;
@@ -72,10 +80,21 @@ interface SessionCookie {
   path?: string;
   session?: boolean;
   expires?: number;
-  partitionKey?: unknown;
+  partitionKey?: { topLevelSite?: string; hasCrossSiteAncestor?: boolean };
   partitionKeyOpaque?: boolean;
   value?: string;
 }
+
+// CDP uses Unix seconds for persistent cookies and -1 for session cookies.
+function cookieLifetime({ session, expires }: SessionCookie): 'valid' | 'expired' | 'invalid' {
+  if (session !== undefined && typeof session !== 'boolean') return 'invalid';
+  if (expires !== undefined && !Number.isFinite(expires)) return 'invalid';
+  if (session === false && expires === undefined) return 'invalid';
+  const isSession = session ?? expires === -1;
+  return !isSession && expires !== undefined && expires <= Date.now() / 1000 ? 'expired' : 'valid';
+}
+
+const COOKIE_DOMAIN = /^\.?[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*$/;
 
 // Absent and expired cookies are pending. Never wait out a conflicting cookie.
 function sessionCookie(cookies: SessionCookie[], workspaceUrl: string): string | null | undefined {
@@ -85,20 +104,16 @@ function sessionCookie(cookies: SessionCookie[], workspaceUrl: string): string |
   let value: string | undefined;
   for (const cookie of cookies) {
     if (cookie?.name !== 'd') continue;
-    if (typeof cookie.domain !== 'string' || !/^\.?[a-zA-Z0-9-]+(?:\.[a-zA-Z0-9-]+)*$/.test(cookie.domain)) return null;
+    if (typeof cookie.domain !== 'string' || !COOKIE_DOMAIN.test(cookie.domain)) return null;
     if (cookie.hostOnly !== undefined && typeof cookie.hostOnly !== 'boolean') return null;
     const hostOnly = cookie.hostOnly ?? !cookie.domain.startsWith('.');
     const domain = cookie.domain.toLowerCase().replace(/^\./, '');
     if (domain !== 'slack.com' && !domain.endsWith('.slack.com')) continue;
     if (domain !== host && (hostOnly || !host.endsWith('.' + domain))) continue;
 
-    // CDP uses Unix seconds for persistent cookies and -1 for session cookies.
-    const { session, expires } = cookie;
-    if (session !== undefined && typeof session !== 'boolean') return null;
-    if (expires !== undefined && !Number.isFinite(expires)) return null;
-    if (session === false && expires === undefined) return null;
-    const isSession = session ?? expires === -1;
-    if (!isSession && expires !== undefined && expires <= Date.now() / 1000) continue;
+    const state = cookieLifetime(cookie);
+    if (state === 'invalid') return null;
+    if (state === 'expired') continue;
 
     // File requests can use other Slack hosts and paths. Stored browser
     // credentials have no way to enforce a narrower or partitioned scope.
@@ -114,6 +129,33 @@ function sessionCookie(cookies: SessionCookie[], workspaceUrl: string): string |
   } catch {
     return null;
   }
+}
+
+// Only a single distinct value can be replayed. Identical values can use
+// any scope that one of the matching cookies explicitly covers.
+function workspaceCookie(cookies: SessionCookie[], workspaceUrl: string): WorkspaceCookie {
+  const host = new URL(workspaceUrl).hostname;
+  let dbd: string | undefined;
+  let dbdDownloadScope: DbdDownloadScope = 'api';
+  for (const cookie of cookies) {
+    if (cookie?.name !== 'dbd' || !isDbdCookieValue(cookie.value) || cookieLifetime(cookie) !== 'valid') continue;
+    const { domain, hostOnly, path, partitionKey, partitionKeyOpaque } = cookie;
+    if (partitionKeyOpaque || (partitionKey !== undefined &&
+        (partitionKey?.topLevelSite !== 'https://slack.com' || partitionKey.hasCrossSiteAncestor))) continue;
+    if (typeof domain !== 'string' || !COOKIE_DOMAIN.test(domain)) continue;
+    if (hostOnly !== undefined && typeof hostOnly !== 'boolean') continue;
+    const normalized = domain.toLowerCase();
+    const parent = normalized.replace(/^\./, '');
+    if (parent !== 'slack.com' && !parent.endsWith('.slack.com')) continue;
+    if (parent !== host && (hostOnly || !normalized.startsWith('.') || !host.endsWith(normalized))) continue;
+    if (path !== undefined && path !== '/' && path !== '/api' && path !== '/api/') continue;
+
+    if (dbd !== undefined && dbd !== cookie.value) return {};
+    dbd = cookie.value;
+    if (path === '/' && normalized === '.slack.com') dbdDownloadScope = 'files';
+    else if (path === '/' && parent === host && dbdDownloadScope === 'api') dbdDownloadScope = 'workspace';
+  }
+  return dbd === undefined ? {} : { dbd, dbdDownloadScope };
 }
 
 export function extractXoxdFromCookies(cookies: SessionCookie[], workspaceUrl: string): string | null {
@@ -215,11 +257,13 @@ async function pollForSession(
     }
     if (local) {
       sawWorkspace = true;
-      const xoxd = await Promise.race([readSessionCookie(session, workspaceUrl), expired]);
-      if (xoxd === 'expired' || xoxd === null || now() >= deadline) break;
-      if (xoxd) {
+      const cookies = await Promise.race([readSessionCookie(session, workspaceUrl), expired]);
+      if (cookies === 'expired' || cookies === null || now() >= deadline) break;
+      if (cookies) {
+        const { xoxd, ...optional } = cookies;
+        const { userAgent, ...team } = local;
         logger.info('Token capture succeeded', { workspaces: 1 });
-        return { ok: true, xoxd, workspaces: [local] };
+        return { ok: true, xoxd, workspaces: [{ ...team, ...optional }], ...(userAgent ? { userAgent } : {}) };
       }
     }
     const alive = await Promise.race([sessionAlive(session), expired]);
@@ -287,7 +331,9 @@ function captureTimeout(headless: boolean | undefined): CaptureFailureResult {
 }
 
 /** Never fall back to dumping the entire browser cookie store. */
-async function readSessionCookie(session: CdpSession, workspaceUrl: string): Promise<string | null | undefined> {
+async function readSessionCookie(
+  session: CdpSession, workspaceUrl: string
+): Promise<({ xoxd: string } & WorkspaceCookie) | null | undefined> {
   try {
     // CDP filters by path. A root query would miss competing API cookies.
     const result = await session.send('Network.getCookies', { urls: [`${workspaceUrl}/api/auth.test`] });
@@ -296,7 +342,8 @@ async function readSessionCookie(session: CdpSession, workspaceUrl: string): Pro
       method: 'Network.getCookies',
       outcome: found ? 'found' : 'not found',
     });
-    return found;
+    if (found == null) return found;
+    return { xoxd: found, ...workspaceCookie(result.cookies, workspaceUrl) };
   } catch {
     logger.debug('Session cookie read failed', { method: 'Network.getCookies' });
     return null;
@@ -339,8 +386,10 @@ function workspaceExpression(workspaceUrl: string): string {
       if (!match) return null;
       const { team, id } = match;
       if (typeof team.token !== 'string' || !/^xoxc-[a-zA-Z0-9-]+$/.test(team.token)) return null;
+      let userAgent;
+      try { userAgent = navigator.userAgent; } catch {}
       return {
-        url: target, token: team.token, id,
+        url: target, token: team.token, id, userAgent,
         name: typeof team.name === 'string' ? team.name : undefined,
       };
     } catch {}
@@ -351,7 +400,7 @@ function workspaceExpression(workspaceUrl: string): string {
 async function readWorkspaceFromLocalStorage(
   session: CdpSession,
   workspaceUrl: string
-): Promise<CapturedWorkspace | 'ambiguous_workspace' | null> {
+): Promise<(CapturedWorkspace & { userAgent?: string }) | 'ambiguous_workspace' | null> {
   try {
     const evaluated = await session.send('Runtime.evaluate', {
       expression: workspaceExpression(workspaceUrl),
@@ -365,6 +414,7 @@ async function readWorkspaceFromLocalStorage(
     return {
       workspaceUrl,
       xoxc: team.token,
+      userAgent: sanitizeUserAgent(team.userAgent),
       ...(typeof team.id === 'string' ? { teamId: team.id } : {}),
       ...(typeof team.name === 'string' ? { teamName: team.name } : {}),
     };

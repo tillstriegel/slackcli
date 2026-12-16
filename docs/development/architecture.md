@@ -31,7 +31,7 @@ important thing to understand about this codebase.
 |---|---|---|
 | Tokens | `xoxb-*` / `xoxp-*`, including rotated `xoxe.xoxb-*` / `xoxe.xoxp-*` | `xoxd-*` cookie + `xoxc-*` token |
 | Transport | `@slack/web-api` `WebClient` | raw `fetch` to `<workspace_url>/api/<method>` |
-| Auth carried by | SDK bearer token | `Cookie: d=<urlencoded xoxd>` + `token` form field |
+| Auth carried by | SDK bearer token | URL-encoded `d` cookie, optional unchanged `dbd` cookie and `token` form field |
 | Discriminated by | `config.auth_type === 'standard'` | `config.auth_type === 'browser'` |
 
 `SlackClient.request()` in `src/lib/slack-client.ts` is the fork:
@@ -146,25 +146,27 @@ that predate the `profile` and `user_id` fields — the tests encode that.
 
 ### Credentials go through a `SecretStore`
 
-Secrets (`token`, `xoxc_token`, `xoxd_token`) are never read or written on a
+Secrets (`token`, `xoxc_token`, `xoxd_token`, `dbd_cookie`) are never read or written on a
 record directly. `src/lib/secret-store.ts` defines a small `SecretStore`
 interface (`get`/`set`/`delete` on string keys of the form
-`<profile key>:<token|xoxc|xoxd>`), and `workspaces.ts` splits every config into
+`<profile key>:<token|xoxc|xoxd|dbd>`), and `workspaces.ts` splits every config into
 metadata (`metadataOf()`) plus secrets (`storeCredentials()` /
 `loadCredentials()` / `deleteCredentials()`).
 
-- `FileSecretStore` keeps secrets inline on the record under their legacy field
-  names — so an all-file `workspaces.json` is byte-for-byte unchanged. It
-  mutates the loaded document; `saveWorkspaces()` still does the one write.
+- `FileSecretStore` keeps credentials inline. The optional `dbd` item stores
+  the download scope and value together, separated by a space. Loading
+  splits them into `dbd_download_scope` and `dbd_cookie`. A refresh without
+  `dbd` deletes the old item. The optional `user_agent` stays in metadata.
+  `saveWorkspaces()` writes the document once.
 - `MacOSKeychainSecretStore` (macOS only) shells out to the `security` CLI
-  (service `slackcli`, account `<profile key>:<token|xoxc|xoxd>`) rather than
+  (service `slackcli`, account `<profile key>:<token|xoxc|xoxd|dbd>`) rather than
   an FFI binding — the `cdp-client.ts` trade-off again. Its `SecurityCliRunner`
   is injectable, the same seam `cdp-client.test.ts` uses for an untestable
   transport, so it is fully unit-tested without a real Mac or keychain. Writes
   are disabled before shell-out; inherited profiles can still be read/deleted.
 - `get` returns `null` only when a secret does not exist. A backend that is
   unavailable or refuses access throws `SecretStoreError` (`reason`
-  `unavailable` / `access_denied`); a record whose secret is missing surfaces as
+  `unavailable` / `access_denied`). A missing required secret raises
   `MissingCredentialError`. Keep those three cases distinct.
 - Only `getWorkspace()` resolves secrets. `auth list` and `auth set-default`
   work from metadata; `auth remove` and `auth logout` delete credentials before
@@ -231,6 +233,15 @@ is valid.
   response.
 - `authenticateAuto()` verifies one selected workspace as described below.
 - `getAuthenticatedClient(identifier?)` resolves a stored profile and returns a client.
+
+Browser verification and subsequent API calls use the same session headers.
+`user-agent.ts` accepts up to 1024 printable ASCII characters and rejects
+controls before trimming spaces. Missing or unsafe values use the historical
+default. Slack-hosted downloads also replay the User-Agent. The client
+validates `dbd` before sending it and checks each download hop separately.
+`files` allows the workspace origin and `https://files.slack.com`.
+`workspace` allows only the workspace origin. All other scopes, including
+missing scope, exclude downloads. CDN hops receive no session headers.
 
 `credential-input.ts` parses stdin tokens without echoing values. Secret TTY
 entry fails before listeners or terminal changes. `slack-url-policy.ts` owns
@@ -299,7 +310,8 @@ details outside LogTape.
    path. The CLI still requires a bare origin. The team map key supplies a
    missing ID when it has the form of a team ID. A conflicting ID or second
    match stops capture before any team data leaves the page. The host checks
-   the projected origin and token format.
+   the projected origin and token format. The same evaluation reads
+   `navigator.userAgent` after a unique match. The host sanitizes it.
 
    The helper queries cookies only for `/api/auth.test` on the selected
    workspace. CDP filters by path, so both `/` and `/api/` cookies can match.
@@ -308,6 +320,13 @@ details outside LogTape.
    Duplicate, narrow or malformed candidates fail immediately. A missing
    or expired persistent cookie causes another storage read and cookie check within the same
    deadline. The helper decodes the value once and checks its syntax.
+
+   From the same response, the helper selects one distinct valid `dbd`
+   value for the workspace. It ignores expired cookies, opaque partitions
+   and partitions outside the Slack site. Identical values can share the
+   broadest confirmed scope. A root path gives `files` for `.slack.com`
+   and `workspace` for the workspace host. Other eligible cookies get
+   `api`, as do cURL imports without domain and path information.
 
    Cookies scoped to other methods such as `/api/users.info` are invisible
    to this query. A unique match for `auth.test` does not guarantee that the
@@ -327,7 +346,7 @@ Each is dependency-free and pure, so each is directly testable:
 
 | Module | Job |
 |---|---|
-| `curl-parser.ts` | Pull `xoxd`/`xoxc` out of a DevTools cURL command. Handles URL-encoded tokens, `-b` / `--cookie` / `-H 'Cookie:'`, and enterprise Slack URLs. The most thoroughly tested file in the repo — use it as the model for new tests. |
+| `curl-parser.ts` | Extracts `xoxd`, `xoxc`, optional `dbd` and User-Agent from DevTools cURL input. Supports URL-encoded form bodies and enterprise Slack URLs. |
 | `slack-url-parser.ts` | Normalise Slack URLs, permalinks, and timestamps into IDs. Also produces the workspace-mismatch warning. |
 | `mrkdwn.ts` | Slack mrkdwn → `rich_text` blocks, for drafts. |
 | `canvas-parser.ts` | Slack canvas (Quip-based) HTML → Markdown, zero dependencies. |
@@ -394,7 +413,7 @@ pieces:
   be pulled out of a shared file.
 - **Redaction** (`src/lib/log-redaction.ts`, `@logtape/redaction`) is applied to
   the formatted line in every sink: Slack tokens (`xox?-…`, including
-  `xoxe.xoxp-` and URL-encoded values), the `d=` cookie, and JWTs. It is the
+  `xoxe.xoxp-` and URL-encoded values), `d=`, `dbd=`, `dbd_cookie` and JWTs. It is the
   safety net. The policy is that call sites **never log request params, message
   text, file contents or search queries** — log IDs, method names, counts,
   statuses and durations. `SlackClient.request()` logs only param *names*, at

@@ -21,7 +21,12 @@ beforeEach(async () => {
       writeFileSync(process.env.HOME + '/auth-call.json', JSON.stringify({ method, token: this.token }));
       return response;
     };
-    globalThis.fetch = async (url) => {
+    globalThis.fetch = async (url, init) => {
+      const headers = new Headers(init.headers);
+      if (headers.get('user-agent') === 'Browser/CANARY' &&
+          headers.get('cookie') === 'd=${xoxd}; dbd=CANARY%2F') {
+        writeFileSync(process.env.HOME + '/session-replayed', 'yes');
+      }
       writeFileSync(process.env.HOME + '/transport-called', 'yes');
       if (String(url) !== 'https://team.slack.com/api/auth.test') throw new Error('Unexpected network');
       return Response.json(response);
@@ -133,4 +138,29 @@ it('keeps unscoped login and upstream update commands offline and side-effect fr
     privateOutput(result);
   }
   expect((await readdir(home)).sort()).toEqual(['fake-browser', 'guard.ts']);
+});
+
+it('replays cURL headers during verification without displaying them', async () => {
+  const cmd = "curl 'https://team.slack.com/api/auth.test' -A 'Browser/CANARY' -b 'd=" + xoxd +
+    "; dbd=CANARY%2F' --data 'token=" + xoxc + "'";
+  for (const args of [['parse-curl'], ['parse-curl', '--login'], ['list']]) {
+    const result = run(['auth', ...args], args[0] === 'list' ? '' : cmd);
+    expect(privateOutput(result)).not.toContain('CANARY');
+    expect(result.exitCode).toBe(0);
+  }
+  expect(await readdir(home)).toContain('session-replayed');
+  const data = await Bun.file(join(home, '.config/slackcli/workspaces.json')).json();
+  expect(data.workspaces.TFAKE.dbd_cookie).toBe('api CANARY%2F');
+});
+
+it('redacts session-shaped workspace names on auth list', async () => {
+  await mkdir(join(home, '.config/slackcli'), { recursive: true });
+  const workspace = {
+    workspace_id: 'TFAKE', auth_type: 'browser', dbd_cookie: 'api CANARY', user_agent: 'xoxc-CANARY',
+    workspace_name: 'dbd=CANARY; "dbd_cookie": "api CANARY" xoxc-CANARY',
+  };
+  await writeFile(join(home, '.config/slackcli/workspaces.json'), JSON.stringify({ workspaces: { TFAKE: workspace } }));
+  const result = run(['auth', 'list']);
+  expect(result.exitCode).toBe(0);
+  expect(privateOutput(result)).not.toContain('CANARY');
 });

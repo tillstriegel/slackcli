@@ -115,3 +115,30 @@ describe('redactFormatter', () => {
     }
   });
 });
+
+it('redacts dbd headers, scoped secrets and token-shaped User-Agents', () => {
+  const line = format(record('Cookie: d=test; dbd=CANARY%2F==; id=123', {
+    dbd_cookie: 'workspace CANARY', user_agent: 'xoxc-CANARY',
+  }));
+  expect(line).not.toContain('CANARY');
+  expect(JSON.parse(line).properties.dbd_cookie).toBe('[REDACTED]');
+  expect(line).toContain('dbd=[REDACTED]; id=123');
+});
+
+it('redacts dbd_cookie inside a serialized diagnostic', () => {
+  const line = format(record(JSON.stringify({ dbd_cookie: 'files CANARY', id: 1 })));
+  expect(JSON.parse(JSON.parse(line).message)).toEqual({ dbd_cookie: '[REDACTED]', id: 1 });
+});
+
+it('redacts dbd in plain and serialized JSON', () => {
+  const fields = { dbd: 'CANARY', id: 1 };
+  const line = format(record(JSON.stringify(fields), fields));
+  const expected = { dbd: '[REDACTED]', id: 1 };
+  expect(JSON.parse(JSON.parse(line).message)).toEqual(expected);
+  expect(JSON.parse(line).properties).toEqual(expected);
+});
+
+it.each(['\n', '\t', '\r', '\x1b[1;31m'])('redacts dbd after %j in formatted JSON', prefix => {
+  const line = format(record(prefix + 'dbd=CANARY; id=1'));
+  expect(JSON.parse(line).message).toBe(prefix + 'dbd=[REDACTED]; id=1');
+});

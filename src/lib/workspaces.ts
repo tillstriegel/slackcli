@@ -430,8 +430,8 @@ export interface MigrationResult {
 //   2. Write them to the TARGET backend (cleaning up on a write failure).
 //   3. Read them back from the target and compare — a failed read-back or a
 //      mismatch both clean up the target and leave the source untouched.
-//   4. Flip `secret_backend` in the in-memory document by replacing the
-//      record with fresh metadata, and mark `secret_cleanup_pending: from` —
+//   4. Flip the backend, keep inline secrets only for the file store,
+//      and mark `secret_cleanup_pending: from` —
 //      the OLD backend's copy still exists (deleting it is `migrateSecrets`'s
 //      job, not this function's, since it must happen only after this flip is
 //      durably saved) and this field is what makes that deletion retryable
@@ -494,17 +494,13 @@ export async function migrateWorkspaceCredentials(
     throw err;
   }
 
-  // metadataOf() only strips secrets, not `secret_backend` — this record's own
-  // metadata still carries the OLD backend's tag, so it must be dropped
-  // explicitly rather than merely conditionally overwritten, or migrating back
-  // to 'file' would silently leave the stale 'keychain' tag in place.
-  const { secret_backend: _oldBackend, secret_cleanup_pending: _oldPending, ...baseMetadata } =
-    metadata as typeof metadata & { secret_backend?: SecretBackend; secret_cleanup_pending?: SecretBackend };
-  data.workspaces[key] = {
-    ...baseMetadata,
-    ...(target === 'file' ? {} : { secret_backend: target }),
-    secret_cleanup_pending: from,
-  } as WorkspaceConfig;
+  if (target === 'file') {
+    // FileSecretStore wrote the verified credentials directly into this record.
+    delete data.workspaces[key].secret_backend;
+  } else {
+    data.workspaces[key] = { ...metadata, secret_backend: target } as WorkspaceConfig;
+  }
+  data.workspaces[key].secret_cleanup_pending = from;
 
   logger.info('Migrated {profile_key} from {from} to {to}', { profile_key: key, from, to: target });
   return { key, authType, from, to: target, migrated: true, pendingCleanup: from };

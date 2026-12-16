@@ -51,6 +51,13 @@ and prefixes are never displayed. Protect the request file like a token file.
 Interactive secret paste is disabled before the terminal starts reading it.
 Legacy positional cURL input warns about argv/history exposure.
 
+With `--login`, SlackCLI uses the copied User-Agent and optional `dbd`
+cookie for the first verification request and later API calls. It accepts
+quoted User-Agent values from `-H`, `--header`, `-A` or `--user-agent` and
+can read URL-encoded token bodies. Invalid or duplicate `dbd` values
+stop the import. The copied request does not show the cookie's domain
+or path, so SlackCLI omits this cookie from downloads.
+
 ## 3. Manual browser token entry
 
 An owner-only local JSON file can contain `xoxd` and `xoxc` string fields:
@@ -64,6 +71,10 @@ The workspace URL must be an HTTPS Slack workspace origin. Enterprise
 subdomains are supported. Paths, queries, fragments, userinfo, nondefault
 ports and `app.slack.com` are refused. A trailing root slash normalizes safely.
 Legacy `--xoxd`/`--xoxc` flags remain with a warning; prefer stdin.
+
+Manual token entry and older profiles use the default User-Agent when
+none was saved. If Slack returns HTTP 403, sign in again with `login-auto`
+or import a fresh browser request with `parse-curl --login`.
 
 Browser-only features include drafts and arbitrary thread-reply lookup.
 Standard tokens keep their normal read, search and message behavior, subject
@@ -80,10 +91,17 @@ one tab. If SSO finishes in a popup or another tab, you may need to open
 `https://app.slack.com/client` in the original tab and select your workspace.
 SlackCLI closes the window, checks the session with Slack and saves just the
 selected identity. Slack must confirm the selected workspace URL. Other
-workspaces in the same client are ignored. Duplicate matches or multiple applicable session
-cookies stop login. Automatic login requires one unpartitioned `d` cookie
+workspaces in the same client are ignored. Duplicate workspace matches or
+multiple applicable `d` cookies stop login. Automatic login requires one unpartitioned `d` cookie
 for the whole `.slack.com` domain and path `/`. Session cookies are accepted.
 An expired persistent cookie does not end the wait for sign-in.
+
+SlackCLI saves the browser's User-Agent and an optional `dbd` cookie.
+Conflicting `dbd` values are omitted. Signing in again without this cookie
+clears the previous value. SlackCLI uses the User-Agent for API calls and
+Slack-hosted downloads. Only root-path cookies allow `dbd` on downloads
+from the workspace, and only a shared `.slack.com` root cookie allows it
+on `files.slack.com`. CDN downloads receive no credentials.
 
 - Supply exactly one workspace origin. Use `https://yourteam.slack.com` or
   `https://yourteam.enterprise.slack.com`. Shared hosts such as

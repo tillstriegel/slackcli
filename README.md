@@ -1,4 +1,4 @@
-> **Privacy fork (`0.13.0-till.3`)**: read [PRIVACY.md](PRIVACY.md). Automatic login requires one workspace URL. Upstream updates remain disabled. Logs are opt-in. Build this fork locally; upstream packages do not include these changes.
+> **Privacy fork (`0.13.0-till.4`)**: read [PRIVACY.md](PRIVACY.md). Automatic login requires one workspace URL. Upstream updates remain disabled. Logs are opt-in. Build this fork locally; upstream packages do not include these changes.
 
 <div align="center">
 

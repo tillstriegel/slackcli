@@ -55,6 +55,12 @@ const server = Bun.serve({
           const origin = ['origin', 'interrupt'].includes(SCENARIO) ? 'https://sso.example' : 'https://app.slack.com';
           const value = runInNewContext(params.expression, {
             origin, location: { origin },
+            navigator: {
+              get userAgent() {
+                if (origin !== 'https://app.slack.com') record('unexpected');
+                return ['missing-ua', 'missing-both'].includes(SCENARIO) ? undefined : 'Browser/CANARY';
+              },
+            },
             localStorage: { getItem(key) { record(key); return JSON.stringify({ teams }); } },
           });
           reply({ result: { value } });
@@ -68,7 +74,12 @@ const server = Bun.serve({
           }
           const cookie = { name: 'd', domain: '.slack.com', path: '/', value: 'xoxd-CANARY-cookie%2B' };
           if (SCENARIO === 'narrow') cookie.domain = 'alpha.slack.com';
-          reply({ cookies: SCENARIO === 'cookie' ? [cookie, cookie] : [cookie] });
+          const cookies = [cookie];
+          if (SCENARIO === 'cookie') cookies.push(cookie);
+          if (!['missing-dbd', 'missing-both'].includes(SCENARIO)) {
+            cookies.push({ ...cookie, name: 'dbd', value: 'CANARY%2F==' });
+          }
+          reply({ cookies });
           return;
         }
         case 'Browser.close':

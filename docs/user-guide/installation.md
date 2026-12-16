@@ -16,7 +16,7 @@ bun run build
 ./dist/slackcli --help
 ```
 
-The local build produces `dist/slackcli`; version `0.13.0-till.3` identifies this
+The local build produces `dist/slackcli`; version `0.13.0-till.4` identifies this
 fork. Review the artifact before placing it on your PATH. Building does not
 install globally. See [development setup](../development/setup.md) for hooks.
 

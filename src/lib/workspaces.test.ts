@@ -599,6 +599,7 @@ describe('migrateWorkspaceCredentials', () => {
     keychain.secrets.set('T1:token', 'xoxb-abc');
     await migrateWorkspaceCredentials(data, backendsWith(data, keychain), 'T1', 'file');
     expect(data.workspaces.T1).not.toHaveProperty('secret_backend');
+    expect(data.workspaces.T1).toHaveProperty('token', 'xoxb-abc');
   });
 
   it('throws for an unknown workspace', async () => {
@@ -670,6 +671,30 @@ describe('migrateOneWorkspace (save-then-cleanup sequencing)', () => {
     const save = async (d: WorkspacesData) => { calls.push(JSON.parse(JSON.stringify(d))); };
     return { save, calls };
   }
+
+  it('saves all browser credentials inline before removing the Keychain copy', async () => {
+    const data: WorkspacesData = {
+      workspaces: { T1: { ...metadataOf(browser()), secret_backend: 'keychain' } as WorkspaceConfig },
+    };
+    const keychain = new FakeKeychainStore();
+    keychain.secrets.set('T1:xoxc', 'xoxc-abc');
+    keychain.secrets.set('T1:xoxd', 'xoxd-abc');
+    keychain.secrets.set('T1:dbd', 'files opaque%2F==');
+    const { save, calls } = recordingSave(data);
+
+    await migrateOneWorkspace(data, backendsWith(data, keychain), 'T1', 'file', save);
+
+    expect(keychain.secrets.size).toBe(0);
+    expect(calls).toHaveLength(2);
+    expect(calls[0].workspaces.T1.secret_cleanup_pending).toBe('keychain');
+    for (const saved of calls) {
+      expect(saved.workspaces.T1).not.toHaveProperty('secret_backend');
+      expect(saved.workspaces.T1).toMatchObject(browser({ dbd_cookie: 'files opaque%2F==' }));
+    }
+    expect(await readWorkspace(calls[1], new FileSecretStore(calls[1]), 'T1')).toEqual(
+      browser({ dbd_cookie: 'opaque%2F==', dbd_download_scope: 'files' }),
+    );
+  });
 
   it('saves once for the flip and again once cleanup succeeds, deleting the old copy', async () => {
     const data: WorkspacesData = { workspaces: { T1: standard() } };
