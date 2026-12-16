@@ -36,8 +36,14 @@ describe.skipIf(process.platform === 'win32')('login-auto CLI', () => {
       expect(alive(Number(read('pid')))).toBe(false);
       if (signal) child.kill(signal);
       else {
-        logout = auth('logout');
-        expect(auth('logout', {}, ['--keep-browser-session']).exitCode).toBe(1);
+        try {
+          logout = auth('logout');
+          const keep = auth('logout', {}, ['--keep-browser-session']);
+          expect(keep.exitCode).toBe(1);
+          expect(keep.stderr.toString()).toContain('locked');
+        } finally {
+          await writeFile(path('resume-verification'), 'yes');
+        }
       }
     }
     if (scenario === 'interrupt') {
@@ -309,10 +315,17 @@ describe.skipIf(process.platform === 'win32')('login-auto CLI', () => {
     const data = JSON.parse(read(config));
     expect(Object.keys(data.workspaces)).toEqual(['TA']);
     expect(data.workspaces.TA).toMatchObject({
+      user_agent: 'Browser/CANARY', dbd_cookie: 'files CANARY%2F==',
       workspace_url: 'https://alpha.slack.com', xoxc_token: 'xoxc-CANARY-alpha', xoxd_token: 'xoxd-CANARY-cookie+',
     });
     expect((await stat(path(config))).mode & 0o777).toBe(0o600);
     expect((await stat(path('.config/slackcli/browser-profile'))).mode & 0o777).toBe(0o700);
+  });
+
+  it.each(['missing-ua', 'missing-dbd', 'missing-both'])('does not save on auth.test HTTP 403 for %s', async scenario => {
+    expect(await run(scenario)).toBe(1);
+    expect(read('requests')).toBe('discovery\nauth.test\n403\n');
+    expect(read(config)).toBe('');
   });
 
   for (const scenario of ['origin', 'duplicate', 'cookie', 'protocol', 'exit', 'denied', 'redirect', 'mismatch', 'wrong-url', 'missing-url-with-id', 'missing-url', 'keyed', 'narrow', 'attach', 'interrupt']) {

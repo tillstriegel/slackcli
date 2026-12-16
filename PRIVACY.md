@@ -1,6 +1,6 @@
 # SlackCLI privacy fork
 
-Version `0.13.0-till.3` identifies this fork. It keeps regular Slack reads,
+Version `0.13.0-till.4` identifies this fork. It keeps regular Slack reads,
 searches, messages and files. Requested Slack operations send credentials and
 request data to Slack; results can contain private data on stdout. This is not
 a promise of zero data egress. No real Slack account was used to test this fork.
@@ -45,15 +45,28 @@ can write credentials to standard error outside the CLI's logging controls.
 
 `slackcli auth login-auto --workspace-url https://team.slack.com` requires
 one explicit workspace origin. SlackCLI checks the origin and proxy environment
-before starting a dedicated browser. It opens the Slack web client, checks the
-document and location origins inside the same expression that reads storage,
-and accepts only one matching team record. It waits for the selected record
-and its session cookie together. Expired persistent cookies are ignored.
-Exactly one `d` cookie must apply to the
-workspace's `/api/auth.test` URL. API and file requests can use different
+before starting a dedicated browser. One expression checks the document and
+location origins against `https://app.slack.com`, reads storage and gets the
+browser's User-Agent. SlackCLI accepts only one matching team record. It
+waits for that record and its session cookie together. Expired persistent
+cookies are ignored. Exactly one `d` cookie must apply to the workspace's
+`/api/auth.test` URL. API and file requests can use different
 Slack hosts and paths, so capture requires an unpartitioned domain cookie
 for `.slack.com` with path `/`. SlackCLI does not intercept requests or read
 their bodies.
+
+The same scoped cookie query can supply an optional `dbd` cookie. SlackCLI
+ignores expired or invalid values, opaque or cross-site partitions and
+cookies outside the selected workspace. Conflicting values cause SlackCLI
+to omit `dbd`. It never requests the entire cookie store.
+
+Browser API calls, including the first `auth.test`, replay the captured
+User-Agent and optional `dbd`. The User-Agent can identify your browser
+and OS. Slack-hosted downloads also use it. On each download hop, SlackCLI
+sends `dbd` only to the selected workspace for a workspace root cookie, or
+to that workspace and `files.slack.com` for a `.slack.com` root cookie.
+For all other scopes and cURL imports, only API calls receive `dbd`. CDN requests
+receive neither the captured User-Agent nor credentials.
 
 The Chrome DevTools Protocol (CDP) endpoint on loopback is unauthenticated.
 While the browser is open, a local process that can reach the port, including
@@ -95,7 +108,8 @@ remain available with warnings because argv and shell history expose secrets.
 Standard access tokens include `xoxb-`, `xoxp-`, `xoxe.xoxb-` and `xoxe.xoxp-`.
 Refresh tokens (`xoxe-`) and browser tokens are refused by standard login.
 
-Credentials remain plaintext in `~/.config/slackcli/workspaces.json`. The
+Credentials, including any `dbd` cookie, remain plaintext in
+`~/.config/slackcli/workspaces.json` alongside the captured User-Agent. The
 credential directory and file use owner-only POSIX modes (0700/0600), repaired
 on existing paths. Symlinked config paths and symlinked or hard-linked files
 are refused. This protects against casual access by other users, not malware

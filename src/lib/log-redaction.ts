@@ -24,21 +24,32 @@ export const SLACK_TOKEN_PATTERN: RedactionPattern = {
 };
 
 /**
- * The `d` session cookie (`Cookie: d=<xoxd…>`). `\b` keeps names such as `id=`
- * or `channel_id=` out of it. Stops at `;`, whitespace, `"` and `\`.
+ * The `d` and `dbd` session cookies. `\b` keeps names such as `id=`
+ * or `channel_id=` out of it. JSON whitespace escapes and ANSI control
+ * sequences can end in a word character. Preserve them in the replacement.
  */
 export const SLACK_COOKIE_PATTERN: RedactionPattern = {
-  pattern: /\bd=[^;\s"\\]+/g,
-  replacement: 'd=[REDACTED]',
+  pattern: /((?:\b|\\[nrt]|(?:\x1b|\\u001[bB])\[[0-?]*[ -/]*[@-~])(?:d|dbd)=)[^;\s"\\\x1b]+/g,
+  replacement: '$1[REDACTED]',
 };
 
 export const SLACK_REDACTION_PATTERNS: RedactionPatterns = [
   SLACK_TOKEN_PATTERN,
   SLACK_COOKIE_PATTERN,
+  // Include JSON embedded as a string in a formatted record.
+  { pattern: /(\\?"dbd(?:_cookie)?\\?"\s*:\s*\\?")[^"\\]*/g, replacement: '$1[REDACTED]' },
   JWT_PATTERN,
 ];
 
 /** Wraps a text formatter so its output never carries a credential. */
 export function redactFormatter(formatter: TextFormatter): TextFormatter {
   return redactByPattern(formatter, SLACK_REDACTION_PATTERNS);
+}
+
+// Diagnostics can contain transport failures or user-supplied values.
+export function redactDiagnostic(message: string): string {
+  for (const { pattern, replacement } of SLACK_REDACTION_PATTERNS) {
+    message = message.replace(pattern, typeof replacement === 'string' ? replacement : '[REDACTED]');
+  }
+  return message;
 }

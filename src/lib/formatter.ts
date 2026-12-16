@@ -1,4 +1,4 @@
-import { SLACK_TOKEN_PATTERN, SLACK_COOKIE_PATTERN } from './log-redaction.ts';
+import { redactDiagnostic } from './log-redaction.ts';
 import chalk from 'chalk';
 import type {
   SlackCanvas, SlackChannel, SlackMessage, SlackUser, WorkspaceConfig,
@@ -86,18 +86,18 @@ export function formatWorkspace(
   // Only surface the profile line when it adds information beyond the ID (i.e. a
   // named or auto-generated key), keeping single-identity output unchanged.
   const profileLine = profileKey && profileKey !== config.workspace_id
-    ? `\n  Profile: ${chalk.cyan(profileKey)}`
+    ? `\n  Profile: ${chalk.cyan(redactDiagnostic(profileKey))}`
     : '';
 
   // Only surface storage when it isn't the default, same rule as the profile
   // line — an all-file setup (still nearly everyone's) prints exactly as before.
   const secretLine = config.secret_backend && config.secret_backend !== 'file'
-    ? `\n  Secrets: ${chalk.cyan(config.secret_backend)}`
+    ? `\n  Secrets: ${chalk.cyan(redactDiagnostic(config.secret_backend))}`
     : '';
 
-  return redactDiagnostic(`${chalk.bold(config.workspace_name)} ${defaultBadge}
-  ID: ${config.workspace_id}${profileLine}
-  Auth: ${authType}${secretLine}`);
+  return `${chalk.bold(redactDiagnostic(config.workspace_name))} ${defaultBadge}
+  ID: ${redactDiagnostic(config.workspace_id)}${profileLine}
+  Auth: ${authType}${secretLine}`;
 }
 
 // Format channel list
@@ -589,11 +589,4 @@ export function formatEmoji(emoji: CustomEmoji): string {
     }
   }
   return output;
-}
-
-// Diagnostics can contain transport failures or user-supplied option values.
-// Data output is unchanged; only error/warning text receives this safety net.
-function redactDiagnostic(message: string): string {
-  return message.replace(SLACK_TOKEN_PATTERN.pattern, '[REDACTED]')
-    .replace(SLACK_COOKIE_PATTERN.pattern, '[REDACTED]');
 }

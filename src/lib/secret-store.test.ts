@@ -474,3 +474,19 @@ describe('secret-store logging', () => {
     expect(routed?.properties).toMatchObject({ profile_key: 'work', backend: 'keychain' });
   });
 });
+
+it('keeps dbd and its scope together and drops both on refresh without dbd', async () => {
+  const config = browser({ user_agent: 'Browser/1', dbd_cookie: 'opaque%2F', dbd_download_scope: 'workspace' });
+  const meta = metadataOf(config);
+  expect(meta).toEqual(metadataOf(browser({ user_agent: 'Browser/1' })));
+  const data = { workspaces: { T1: meta as WorkspaceConfig } };
+  for (const store of [new MemoryStore(), new FileSecretStore(data)]) {
+    await storeCredentials(store, 'T1', config);
+    expect(await loadCredentials(store, 'T1', meta)).toEqual(config);
+    expect(credentialsMatch(config, { ...config, dbd_download_scope: 'files' })).toBe(false);
+    expect(credentialsMatch(config, { ...config, dbd_cookie: 'different' })).toBe(false);
+    await storeCredentials(store, 'T1', browser());
+    expect(await store.get('T1:dbd')).toBeNull();
+    expect(await loadCredentials(store, 'T1', metadataOf(browser()))).toEqual(browser());
+  }
+});

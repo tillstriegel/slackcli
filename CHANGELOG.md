@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Privacy fork (0.13.0-till.4)
+- Replay the browser User-Agent during verification, API calls and Slack-hosted downloads after `auth login-auto` or `auth parse-curl --login` (#535)
+- Preserve the optional `dbd` cookie for browser API calls, restrict downloads to its confirmed scope and accept URL-encoded cURL token bodies (#558)
+
 ### Privacy fork (0.13.0-till.3)
 - Restore `auth login-auto` for one required `--workspace-url` in a dedicated browser. Require a matching Slack identity and a session cookie valid across Slack hosts. Use only the default dedicated profile, isolate browser cleanup and redact token-shaped metadata in `auth list`. Compiled builds ignore local dotenv and bunfig files. Reject Bun fetch diagnostics and relative browser overrides. Keep macOS launches in the login session, ignore expired persistent cookies and serialize all workspace changes. Handle interrupts through verification, finish profile changes before exiting, release the lock on failed spawn, check POSIX group and Windows tree shutdown, report navigation failures and reject oversized timeouts. Browser and SSO traffic can reach third parties. Upstream updates remain disabled. This local fork change has no upstream issue.
 

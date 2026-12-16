@@ -4,13 +4,15 @@ import { getLogger } from '@logtape/logtape';
 import { basename } from 'node:path';
 import { readFile, stat } from 'node:fs/promises';
 import type {
+  BrowserAuthConfig,
   SlackAuthTestResponse,
   SlackDraftListResponse,
   WorkspaceConfig,
 } from '../types/index.ts';
 import { assertSafeSlackTransport, assertSlackMethod, canonicalWorkspaceOrigin, isSlackHost, slackFileUrl } from './slack-url-policy.ts';
 import { parseMrkdwn } from './mrkdwn.ts';
-import { extractSlackWorkspaceName } from './curl-parser.ts';
+import { browserUserAgent } from './user-agent.ts';
+import { extractSlackWorkspaceName, isDbdCookieValue } from './curl-parser.ts';
 import { RateLimiter, slackRateLimiter } from './rate-limiter.ts';
 import { decideRetry, parseRetryAfter, resolveRetryOptions } from './retry.ts';
 import type { RetryOptions } from './retry.ts';
@@ -95,14 +97,37 @@ function failureReason(slackError: string | undefined, httpStatus: number | unde
 const FILE_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const MAX_FILE_REDIRECTS = 5;
 
-function buildFileAuthHeaders(config: WorkspaceConfig): Record<string, string> {
+// A transport or Slack can echo a session value without its header or field name.
+function reflectsBrowserSession(config: BrowserAuthConfig, message: string): boolean {
+  return [
+    config.xoxc_token, config.xoxd_token, encodeURIComponent(config.xoxd_token),
+    config.dbd_cookie, config.user_agent,
+  ].some(value => value && message.includes(value));
+}
+
+function buildBrowserCookieHeader(config: BrowserAuthConfig, includeDbd = true): string {
+  const session = `d=${encodeURIComponent(config.xoxd_token)}`;
+  const { dbd_cookie: dbd } = config;
+  if (!includeDbd || dbd === undefined) return session;
+  if (!isDbdCookieValue(dbd)) {
+    throw new Error('Invalid dbd cookie. Import the browser session again.');
+  }
+  return `${session}; dbd=${dbd}`;
+}
+
+function buildFileAuthHeaders(config: WorkspaceConfig, url: URL): Record<string, string> {
   if (config.auth_type === 'standard') {
     return { Authorization: `Bearer ${config.token}` };
   }
-  canonicalWorkspaceOrigin(config.workspace_url);
+  const origin = canonicalWorkspaceOrigin(config.workspace_url);
+  const scope = config.dbd_download_scope;
+  const includeDbd =
+    (scope === 'files' && url.origin === 'https://files.slack.com') ||
+    ((scope === 'files' || scope === 'workspace') && url.origin === origin);
   return {
-    Cookie: `d=${encodeURIComponent(config.xoxd_token)}`,
+    Cookie: buildBrowserCookieHeader(config, includeDbd),
     Origin: 'https://app.slack.com',
+    'User-Agent': browserUserAgent(config),
   };
 }
 
@@ -286,8 +311,7 @@ export class SlackClient {
       formParams[key] = typeof value === 'object' ? JSON.stringify(value) : String(value);
     }
     const formBody = new URLSearchParams(formParams);
-    // URL-encode the xoxd token for the cookie
-    const encodedXoxdToken = encodeURIComponent(this.config.xoxd_token);
+    const cookie = buildBrowserCookieHeader(this.config);
 
     let response: Response;
     assertSafeSlackTransport();
@@ -297,16 +321,18 @@ export class SlackClient {
         method: 'POST',
         redirect: 'manual',
         headers: {
-          'Cookie': `d=${encodedXoxdToken}`,
+          'Cookie': cookie,
           'Content-Type': 'application/x-www-form-urlencoded',
           'Origin': 'https://app.slack.com',
-          'User-Agent': 'Mozilla/5.0 (compatible; SlackCLI/0.1.0)',
+          'User-Agent': browserUserAgent(this.config),
         },
         body: formBody,
       });
-    } catch (error: any) {
+    } catch (error) {
       // No response at all: the request may or may not have reached Slack.
-      throw new SlackTransportError(`Slack API error: ${error?.message}`, undefined, undefined, true);
+      const message = error instanceof Error ? error.message : 'Network error';
+      const reason = reflectsBrowserSession(this.config, message) ? 'Network error' : message;
+      throw new SlackTransportError(`Slack API error: ${reason}`, undefined, undefined, true);
     }
     meta.httpStatus = response.status;
 
@@ -335,10 +361,15 @@ export class SlackClient {
       }
 
       return data;
-    } catch (error: any) {
+    } catch (error) {
+      // Check body read failures as well as Slack errors. Never attach a
+      // reflected error code to slackData, which also feeds the request log.
+      if (!(error instanceof Error) || reflectsBrowserSession(this.config, error.message)) {
+        throw new Error('Slack API error: Unknown API error');
+      }
       const wrapped = new Error(`Slack API error: ${error.message}`);
-      if (error && typeof error === 'object' && 'slackData' in error) {
-        (wrapped as any).slackData = (error as any).slackData;
+      if ('slackData' in error) {
+        (wrapped as any).slackData = error.slackData;
       }
       throw wrapped;
     }
@@ -849,9 +880,21 @@ export class SlackClient {
   // Fetch a Slack-hosted file with the configured authentication. Returning the
   // response lets callers either buffer textual content or stream binary bytes.
   async fetchFile(url: string): Promise<Response> {
+    try {
+      return await this.fetchFileWithRedirects(url);
+    } catch (error) {
+      if (this.config.auth_type === 'browser' &&
+          (!(error instanceof Error) || reflectsBrowserSession(this.config, error.message))) {
+        throw new Error('Download failed');
+      }
+      throw error;
+    }
+  }
+
+  private async fetchFileWithRedirects(url: string): Promise<Response> {
     let currentUrl = slackFileUrl(url, true);
     assertSafeSlackTransport();
-    const authHeaders = buildFileAuthHeaders(this.config);
+    if (this.config.auth_type === 'browser') canonicalWorkspaceOrigin(this.config.workspace_url);
 
     for (let redirects = 0; redirects <= MAX_FILE_REDIRECTS; redirects += 1) {
       // Decided per hop: credentials go only to Slack hosts, never to a
@@ -859,7 +902,7 @@ export class SlackClient {
       assertSafeSlackTransport();
       const response = await fetch(currentUrl, {
         verbose: false,
-        headers: isSlackHost(currentUrl) ? authHeaders : {},
+        headers: isSlackHost(currentUrl) ? buildFileAuthHeaders(this.config, currentUrl) : {},
         redirect: 'manual',
       });
       // Host only: file paths can carry file names.

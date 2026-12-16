@@ -2,6 +2,7 @@ import { spawn } from 'node:child_process';
 import { getLogger } from '@logtape/logtape';
 import type {
   AuthType,
+  DbdDownloadScope,
   SecretBackend,
   WorkspaceConfig,
   WorkspaceMetadata,
@@ -24,23 +25,24 @@ const logger = getLogger(['slackcli', 'secret-store']);
 // ---------------------------------------------------------------------------
 
 // The kinds of secret a workspace can hold. Standard auth has one token;
-// browser auth has the xoxc token plus the xoxd session cookie.
-export type CredentialKind = 'token' | 'xoxc' | 'xoxd';
+// browser auth has the xoxc token, the xoxd session cookie, and an optional dbd cookie.
+export type CredentialKind = 'token' | 'xoxc' | 'xoxd' | 'dbd';
 
 export const CREDENTIAL_KINDS: Record<AuthType, readonly CredentialKind[]> = {
   standard: ['token'],
-  browser: ['xoxc', 'xoxd'],
+  browser: ['xoxc', 'xoxd', 'dbd'],
 };
 
 // Every kind, for cleaning up after a record whose auth_type is missing or
 // unknown (a hand-edited or damaged file) — deleting an absent kind is a no-op.
-const ALL_CREDENTIAL_KINDS: readonly CredentialKind[] = ['token', 'xoxc', 'xoxd'];
+const ALL_CREDENTIAL_KINDS: readonly CredentialKind[] = ['token', 'xoxc', 'xoxd', 'dbd'];
 
 // Where each kind lives on a WorkspaceConfig record.
-const CREDENTIAL_FIELDS: Record<CredentialKind, 'token' | 'xoxc_token' | 'xoxd_token'> = {
+const CREDENTIAL_FIELDS: Record<CredentialKind, 'token' | 'xoxc_token' | 'xoxd_token' | 'dbd_cookie'> = {
   token: 'token',
   xoxc: 'xoxc_token',
   xoxd: 'xoxd_token',
+  dbd: 'dbd_cookie',
 };
 
 // A backend stores opaque string secrets under string keys.
@@ -106,7 +108,11 @@ export function parseSecretKey(key: string): { ref: string; kind: CredentialKind
 // Split a full config into the secrets it carries, keyed by kind.
 function credentialsOf(config: WorkspaceConfig): Array<[CredentialKind, string]> {
   if (config.auth_type === 'standard') return [['token', config.token]];
-  return [['xoxc', config.xoxc_token], ['xoxd', config.xoxd_token]];
+  const credentials: Array<[CredentialKind, string]> = [['xoxc', config.xoxc_token], ['xoxd', config.xoxd_token]];
+  const { dbd_cookie: dbd, dbd_download_scope: scope } = config;
+  // Keep the scope and cookie in one item so a credential refresh updates them together.
+  if (dbd !== undefined) credentials.push(['dbd', scope === undefined ? dbd : `${scope} ${dbd}`]);
+  return credentials;
 }
 
 // The config with its secrets removed — what is safe to keep as metadata.
@@ -115,7 +121,13 @@ export function metadataOf(config: WorkspaceConfig): WorkspaceMetadata {
     const { token: _token, ...metadata } = config;
     return metadata;
   }
-  const { xoxc_token: _xoxc, xoxd_token: _xoxd, ...metadata } = config;
+  const {
+    xoxc_token: _xoxc,
+    xoxd_token: _xoxd,
+    dbd_cookie: _dbd,
+    dbd_download_scope: _scope,
+    ...metadata
+  } = config;
   return metadata;
 }
 
@@ -128,10 +140,13 @@ export async function storeCredentials(
   for (const [kind, value] of credentialsOf(config)) {
     await store.set(secretKey(ref, kind), value);
   }
+  if (config.auth_type === 'browser' && config.dbd_cookie === undefined) {
+    await store.delete(secretKey(ref, 'dbd'));
+  }
 }
 
 // Rebuild a full config from stored metadata plus the secrets in the store.
-// A missing secret throws MissingCredentialError; backend failures propagate.
+// A missing required secret throws MissingCredentialError; backend failures propagate.
 export async function loadCredentials(
   store: SecretStore,
   ref: string,
@@ -148,6 +163,7 @@ export async function loadCredentials(
   const secrets: Partial<Record<CredentialKind, string>> = {};
   for (const kind of kinds) {
     const value = await store.get(secretKey(ref, kind));
+    if (value === null && kind === 'dbd') continue;
     if (value === null) throw new MissingCredentialError(ref, kind);
     secrets[kind] = value;
   }
@@ -155,10 +171,14 @@ export async function loadCredentials(
   if (metadata.auth_type === 'standard') {
     return { ...metadata, token: secrets.token as string };
   }
+  const scopedDbd = secrets.dbd?.match(/^(api|workspace|files) (.+)$/);
+  const dbd = scopedDbd?.[2] ?? secrets.dbd;
   return {
     ...metadata,
     xoxc_token: secrets.xoxc as string,
     xoxd_token: secrets.xoxd as string,
+    ...(dbd !== undefined ? { dbd_cookie: dbd } : {}),
+    ...(scopedDbd ? { dbd_download_scope: scopedDbd[1] as DbdDownloadScope } : {}),
   };
 }
 
@@ -178,7 +198,7 @@ export async function deleteCredentials(
 // ---------------------------------------------------------------------------
 // FileSecretStore: the legacy backend. Secrets live inline on the profile's
 // record in the loaded workspaces.json document, under the same field names as
-// always (`token`, `xoxc_token`, `xoxd_token`). It mutates the in-memory
+// always (`token`, `xoxc_token`, `xoxd_token`, `dbd_cookie`). It mutates the in-memory
 // document only; the caller persists it with saveWorkspaces(), which keeps the
 // file's 0600 mode and the one-write-per-command behaviour.
 // ---------------------------------------------------------------------------
@@ -227,12 +247,10 @@ export class FileSecretStore implements SecretStore {
 // MacOSKeychainSecretStore: shells out to the macOS `security` CLI rather than
 // adding an FFI binding to Security.framework — the same trade-off
 // cdp-client.ts made against Playwright, to stay inside the 150MB CI binary
-// budget with no extra dependency. `security add-generic-password -w <value>`
-// has no way to pass the secret except as an argv element, so it is briefly
-// visible to other processes on the same host via `ps`; that is a known,
-// documented limitation of the shell-out approach (see docs/user-guide), not
-// an oversight. Every item is stored under service "slackcli", account
-// `<profile key>:<token|xoxc|xoxd>` (secretKey()).
+// budget with no extra dependency. Writes are disabled because the inherited
+// write command would expose secrets in argv. Existing items use service
+// "slackcli", account
+// `<profile key>:<token|xoxc|xoxd|dbd>` (secretKey()).
 // ---------------------------------------------------------------------------
 
 const KEYCHAIN_SERVICE = 'slackcli';
@@ -394,5 +412,9 @@ export function credentialsMatch(a: WorkspaceConfig, b: WorkspaceConfig): boolea
   if (a.auth_type === 'standard') {
     return b.auth_type === 'standard' && a.token === b.token;
   }
-  return b.auth_type === 'browser' && a.xoxc_token === b.xoxc_token && a.xoxd_token === b.xoxd_token;
+  return b.auth_type === 'browser'
+    && a.xoxc_token === b.xoxc_token
+    && a.xoxd_token === b.xoxd_token
+    && a.dbd_cookie === b.dbd_cookie
+    && a.dbd_download_scope === b.dbd_download_scope;
 }

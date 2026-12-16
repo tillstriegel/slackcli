@@ -261,6 +261,76 @@ describe('SlackClient.fetchFile', () => {
 
   const ok = (body = 'report') => () => new Response(body, { status: 200 });
 
+  const session = {
+    workspace_id: 'T1', workspace_name: 'Example', workspace_url: 'https://example.slack.com',
+    auth_type: 'browser' as const, xoxd_token: 'xoxd-test+', xoxc_token: 'xoxc-test',
+    user_agent: 'Browser/1', dbd_cookie: 'opaque%2F==',
+  };
+
+  it.each([
+    session.xoxc_token, session.xoxd_token, encodeURIComponent(session.xoxd_token), session.dbd_cookie,
+  ])('keeps reflected session value %s out of browser errors', async value => {
+    const client = new SlackClient(session, {
+      rateLimiter: new RateLimiter({ maxConcurrent: 1, minIntervalMs: 0 }),
+      retry: { maxRetries: 0 },
+    });
+    const message = 'reflected ' + value;
+    const fail = () => { throw new TypeError(message); };
+    scriptFetch([
+      fail,
+      () => Response.json({ ok: false, error: message }),
+      () => new Response(new ReadableStream({ start(controller) { controller.error(new Error(message)); } })),
+      fail,
+    ]);
+
+    const transport = await client.testAuth().catch(error => error);
+    expect(transport).toBeInstanceOf(SlackTransportError);
+    expect(transport.networkError).toBe(true);
+    expect(transport.message).not.toContain(value);
+
+    const api = await client.testAuth().catch(error => error);
+    expect(api).toBeInstanceOf(Error);
+    expect(api.message).not.toContain(value);
+    expect(api.slackData).toBeUndefined();
+
+    const body = await client.testAuth().catch(error => error);
+    expect(body).toBeInstanceOf(Error);
+    expect(body.message).not.toContain(value);
+
+    const download = await client.fetchFile(FILE_URL).catch(error => error);
+    expect(download).toBeInstanceOf(Error);
+    expect(download.message).not.toContain(value);
+  });
+
+  it.each(['api', 'workspace', 'files', undefined] as const)('checks dbd scope %s on every hop', async scope => {
+    const requests = scriptFetch([
+      redirectTo('https://downloads.slack-edge.com/report'),
+      redirectTo('https://example.slack.com/report'),
+      redirectTo('https://other.slack.com/report'),
+      ok(),
+    ]);
+    await new SlackClient({ ...session, dbd_download_scope: scope }).fetchFile(FILE_URL);
+    const d = 'd=xoxd-test%2B';
+    const both = d + '; dbd=opaque%2F==';
+    expect(requests.map(r => [r.headers.get('Cookie'), r.headers.get('User-Agent')])).toEqual([
+      [scope === 'files' ? both : d, 'Browser/1'],
+      [null, null],
+      [scope === 'files' || scope === 'workspace' ? both : d, 'Browser/1'],
+      [d, 'Browser/1'],
+    ]);
+    expect([...requests[1].headers]).toEqual([]);
+  });
+
+  it('refuses invalid dbd before transport', async () => {
+    const requests = scriptFetch([]);
+    const client = new SlackClient({ ...session, dbd_cookie: 'bad; extra=1', dbd_download_scope: 'files' },
+      { retry: { maxRetries: 0 } });
+    await expect(client.testAuth()).rejects.toThrow('Invalid dbd');
+    await expect(client.fetchFile(FILE_URL)).rejects.toThrow('Invalid dbd');
+    expect(requests).toHaveLength(0);
+  });
+
+
   it.each([
     ['a non-HTTPS URL', 'http://files.slack.com/files-pri/T123-F123/report.txt', 'URL is not a secure Slack URL'],
     ['a look-alike host', 'https://files.slack.com.evil.com/report.txt', 'URL is not hosted by Slack'],
@@ -931,6 +1001,15 @@ describe('SlackClient request logging', () => {
   function records(file: string): Array<Record<string, any>> {
     return readFileSync(file, 'utf-8').trim().split('\n').map((line) => JSON.parse(line));
   }
+
+  it('does not log a dbd value reflected as a Slack error code', async () => {
+    const file = await logTo();
+    const dbd_cookie = 'private_cookie_value';
+    globalThis.fetch = (async (_input, _init) => Response.json({ ok: false, error: dbd_cookie })) as typeof fetch;
+    const client = new SlackClient({ ...browserConfig, dbd_cookie }, { rateLimiter: noPacing() });
+    await expect(client.testAuth()).rejects.toThrow('Slack API error');
+    expect(readFileSync(file, 'utf-8')).not.toContain(dbd_cookie);
+  });
 
   it('logs a failing browser call with its Slack error and HTTP status, and no credential', async () => {
     const file = await logTo();

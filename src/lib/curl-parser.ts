@@ -1,17 +1,18 @@
+/** Extract Slack authentication tokens from a copied cURL command. */
 import { canonicalWorkspaceOrigin } from './slack-url-policy.ts';
-/**
- * Curl command parser for extracting Slack authentication tokens
- */
+import { sanitizeUserAgent } from './user-agent.ts';
 
 export interface ParsedCurlResult {
   workspaceName: string;
   workspaceUrl: string;
   xoxd: string;
   xoxc: string;
+  userAgent?: string;
+  dbd?: string;
 }
 
 export interface ParseError {
-  field: 'workspace' | 'xoxd' | 'xoxc';
+  field: 'workspace' | 'xoxd' | 'xoxc' | 'dbd';
   message: string;
 }
 
@@ -34,6 +35,34 @@ export function extractSlackWorkspaceName(url: string): string {
  */
 const DATA_BODY_PATTERN = /--data(?:-raw)?\s+\$?(?:'([^']+)'|"([^"]+)")/;
 
+// Scan quoted options in order. Never execute the pasted command.
+// Match quotes before trimming to avoid backtracking on long blank headers.
+function sessionHeaders(input: string): { cookie: string; userAgent?: string } {
+  const options = /(?:^|\s)(-H|--header|-A|--user-agent|-b|--cookie)\s+(?:'([^']*)'|"([^"]*)")/g;
+  const cookies: string[] = [];
+  let agent: string | undefined;
+  for (const [, flag, single, double] of input.matchAll(options)) {
+    const value = single ?? double;
+    if (flag === '-A' || flag === '--user-agent') {
+      agent ??= value;
+    } else if (flag === '-b' || flag === '--cookie') {
+      cookies.push(value.trimStart());
+    } else if (/^cookie:/i.test(value)) {
+      cookies.push(value.slice('Cookie:'.length).trimStart());
+    } else if (/^user-agent:/i.test(value)) {
+      // Preserve controls at both edges for the sanitizer to reject.
+      agent ??= value.slice('User-Agent:'.length).replace(/^ +/, '');
+    }
+  }
+  return { cookie: cookies.join('; '), userAgent: sanitizeUserAgent(agent) };
+}
+
+// RFC 6265 cookie-octet. Preserve the encoded value exactly as received.
+export function isDbdCookieValue(value: unknown): value is string {
+  return typeof value === 'string' && value.length > 0
+    && !/[^\x21\x23-\x2B\x2D-\x3A\x3C-\x5B\x5D-\x7E]/.test(value);
+}
+
 /**
  * Parse a cURL command and extract Slack authentication tokens
  */
@@ -54,21 +83,19 @@ export function parseCurlCommand(curlInput: string): ParsedCurlResult {
   }
   const workspaceName = extractSlackWorkspaceName(workspaceUrl);
 
-  // Extract xoxd token from cookie header
-  // Supports: -b 'cookies', --cookie 'cookies', -H 'Cookie: cookies'
-  // The value's first character excludes whitespace so `\s*` and the value
-  // never compete for the same characters (quadratic backtracking, #213).
-  const cookieMatch = /(?:-b|--cookie)\s+'([^']+)'|-H\s+'[Cc]ookie:\s*([^'\s][^']*)'/.exec(
-    curlInput
-  );
-  const cookieHeader = cookieMatch ? (cookieMatch[1] || cookieMatch[2]) : '';
-
+  const { cookie: cookieHeader, userAgent } = sessionHeaders(curlInput);
   const xoxdMatch = /(?:^|;\s*)d=(xoxd-[^;]+)/.exec(cookieHeader);
   if (!xoxdMatch) {
     throw new CurlParseError('xoxd', 'Could not find xoxd token in cookie header (d=xoxd-...)');
   }
   const xoxdEncoded = xoxdMatch[1];
   const xoxd = decodeURIComponent(xoxdEncoded);
+
+  const dbdMatches = [...cookieHeader.matchAll(/(?:^|;\s*)dbd=([^;]*)/g)];
+  const dbd = dbdMatches[0]?.[1];
+  if (dbdMatches.length > 1 || (dbd !== undefined && !isDbdCookieValue(dbd))) {
+    throw new CurlParseError('dbd', 'Expected one valid dbd cookie in the cURL command');
+  }
 
   // Extract xoxc token from data
   const dataMatch = DATA_BODY_PATTERN.exec(curlInput);
@@ -77,16 +104,18 @@ export function parseCurlCommand(curlInput: string): ParsedCurlResult {
   const xoxcMatch =
     /name="token".*?(xoxc-[a-zA-Z0-9-]+)/.exec(dataContent) ||
     /"token"\s*:\s*"(xoxc-[a-zA-Z0-9-]+)"/.exec(dataContent);
-  if (!xoxcMatch) {
+  const xoxc = xoxcMatch?.[1] ?? new URLSearchParams(dataContent).get('token');
+  if (!xoxc || !/^xoxc-[a-zA-Z0-9-]+$/.test(xoxc)) {
     throw new CurlParseError('xoxc', 'Could not find xoxc token in request data');
   }
-  const xoxc = xoxcMatch[1];
 
   return {
     workspaceName,
     workspaceUrl,
     xoxd,
     xoxc,
+    ...(dbd !== undefined ? { dbd } : {}),
+    ...(userAgent ? { userAgent } : {}),
   };
 }
 

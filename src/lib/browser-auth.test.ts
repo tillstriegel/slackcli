@@ -413,6 +413,7 @@ describe('isSafeStartUrl', () => {
 });
 
 interface FakeOptions {
+  userAgent?: unknown;
   cookies?: Array<{ name: string; domain: string; path?: string; value: string }>;
   localConfig?: string | null;
   throwOn?: string;
@@ -427,9 +428,10 @@ interface FakeOptions {
 function evaluatePage(
   params: Record<string, unknown> | undefined,
   config: string | null | undefined,
-  page: { origin: unknown; opaque?: boolean; reads?: unknown[] } = { origin: CLIENT }
+  page: { origin: unknown; opaque?: boolean; reads?: unknown[]; userAgent?: unknown } = { origin: CLIENT }
 ) {
   return runInNewContext(String(params?.expression), {
+    navigator: { userAgent: page.userAgent },
     location: { origin: page.origin },
     origin: page.opaque ? 'null' : page.origin,
     localStorage: {
@@ -483,7 +485,7 @@ function makeFakeSession(options: FakeOptions = {}) {
         return { cookies } as T;
       }
       if (method === 'Runtime.evaluate') {
-        return { result: { value: evaluatePage(params, options.localConfig) } } as T;
+        return { result: { value: evaluatePage(params, options.localConfig, { origin: CLIENT, userAgent: options.userAgent }) } } as T;
       }
       return {} as T;
     },
@@ -1293,4 +1295,53 @@ it.each(['https://user@team.slack.com/', 'https://team%2eslack.com/', 'https://t
   'https://team.slack.com/?query=1', 'https://team.slack.com/#fragment'])('refuses unsafe raw localConfig origin %s', async url => {
   const raw = JSON.stringify({ teams: { T1: { url, token: 'xoxc-FAKE' } } });
   expect(await readConfig(raw, 'https://team.slack.com')).toEqual([]);
+});
+
+describe('scoped session headers', () => {
+  const d = { name: 'd', domain: '.slack.com', path: '/', value: 'xoxd-session' };
+  const dbd = { ...d, name: 'dbd', value: 'opaque%2F' };
+  async function capture(cookies: NonNullable<FakeOptions['cookies']>, userAgent = 'Browser/1') {
+    const session = makeFakeSession({ cookies: [d, ...cookies], userAgent, localConfig: LOCAL_CONFIG });
+    const result = await captureSlackTokens(session, { ...captureDeps, now: advancingClock() });
+    expect(session.commands).toEqual(['Runtime.enable', 'Page.navigate', 'Runtime.evaluate', 'Network.getCookies']);
+    if (!result.ok) throw new Error(result.reason);
+    return result;
+  }
+
+  it('reads the User-Agent in the storage evaluation and sanitizes it on the host', async () => {
+    expect((await capture([])).userAgent).toBe('Browser/1');
+    expect((await capture([], 'bad\r\nua')).userAgent).toBeUndefined();
+  });
+
+  it.each([
+    ['.slack.com', '/', 'files'], ['alpha.slack.com', '/', 'workspace'],
+    ['.alpha.slack.com', '/', 'workspace'], ['.slack.com', '/api', 'api'],
+    ['alpha.slack.com', '/api/', 'api'], ['.slack.com', undefined, 'api'],
+  ] as const)('limits %s %s to %s', async (domain, path, scope) => {
+    const result = await capture([{ ...dbd, domain, path }]);
+    expect(result.workspaces[0]).toMatchObject({ dbd: dbd.value, dbdDownloadScope: scope });
+  });
+
+  it('ignores expired, invalid, foreign and opaque cookies', async () => {
+    const ignored = [
+      { expires: 0 }, { session: false, expires: Date.now() / 1000 }, { session: false },
+      { expires: NaN }, { domain: 'beta.slack.com' }, { path: '/client' }, { value: 'bad;cookie' },
+      { partitionKeyOpaque: true }, { partitionKey: { topLevelSite: 'https://other.example' } },
+      { partitionKey: { topLevelSite: 'https://slack.com', hasCrossSiteAncestor: true } },
+    ].map(fields => ({ ...dbd, value: 'ignored', ...fields }));
+    const current = { ...dbd, expires: -1, partitionKey: { topLevelSite: 'https://slack.com' } };
+    expect((await capture([...ignored, current])).workspaces[0].dbd).toBe(dbd.value);
+    expect((await capture(ignored)).workspaces[0]).not.toHaveProperty('dbd');
+  });
+
+  it('omits conflicting values and combines identical valid scopes in either order', async () => {
+    const api = { ...dbd, path: '/api' };
+    for (const cookies of [[api, dbd], [dbd, api]]) {
+      expect((await capture(cookies)).workspaces[0].dbdDownloadScope).toBe('files');
+      const [first, second] = cookies;
+      const team = (await capture([first, { ...second, value: 'other' }])).workspaces[0];
+      expect(team).not.toHaveProperty('dbd');
+      expect(team).not.toHaveProperty('dbdDownloadScope');
+    }
+  });
 });

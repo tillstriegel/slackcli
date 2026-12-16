@@ -345,3 +345,47 @@ describe('looksLikeCurlCommand', () => {
     expect(looksLikeCurlCommand('curl\thttps://example.com')).toBe(true);
   });
 });
+
+describe('browser session headers', () => {
+  const cmd = "curl 'https://team.slack.com/api/test' -b 'd=xoxd-test; dbd=opaque%2F==' --data 'token=xoxc%2Dtest'";
+  it.each(["-H 'user-agent: Browser/1'", '--header "User-Agent: Browser/1"', "-A 'Browser/1'", '--user-agent "Browser/1"'])(
+    'reads %s with a URL-encoded body and preserves cookie bytes', flag => {
+      expect(parseCurlCommand(cmd + ' ' + flag)).toMatchObject({
+        userAgent: 'Browser/1', dbd: 'opaque%2F==', xoxc: 'xoxc-test',
+      });
+    });
+  it('omits unsafe User-Agents', () => {
+    for (const bad of ['\nBrowser', 'Browser\r\nInjected', 'Browser\t', 'ü']) {
+      expect(parseCurlCommand(CURL_SINGLE_LINE + " -H 'User-Agent: " + bad + "'").userAgent).toBeUndefined();
+    }
+  });
+  it('rejects invalid and duplicate dbd values without quoting them', () => {
+    for (const value of ['', 'secret; dbd=secret', 'secret space', 'secret\n', 'secret,', 'secret\\', 'secret"', 'secretü']) {
+      expect(() => parseCurlCommand(cmd.replace('opaque%2F==', value))).toThrow(/^Expected one valid dbd cookie in the cURL command$/);
+    }
+  });
+
+  it.each([
+    "-b 'd=xoxd-test' -H 'Cookie: dbd=opaque%2F=='",
+    "--cookie 'dbd=opaque%2F==' --header \"cookie: d=xoxd-test\"",
+    "-H 'Cookie: d=xoxd-test' --cookie 'dbd=opaque%2F=='",
+  ])('reads cookies split across %s', headers => {
+    const input = cmd.replace("-b 'd=xoxd-test; dbd=opaque%2F=='", headers);
+    expect(parseCurlCommand(input)).toMatchObject({ xoxd: 'xoxd-test', dbd: 'opaque%2F==' });
+  });
+
+  it.each(["-b 'dbd=opaque%2F=='", "--cookie 'dbd=other'", "-H 'Cookie: dbd=other'"])(
+    'rejects duplicate dbd in a separate %s', extra => {
+      expect(() => parseCurlCommand(cmd + ' ' + extra)).toThrow(/^Expected one valid dbd cookie/);
+    });
+
+  it('validates a dbd supplied only in a later header', () => {
+    const input = cmd.replace('; dbd=opaque%2F==', '') + " -H 'Cookie: dbd=bad value'";
+    expect(() => parseCurlCommand(input)).toThrow(/^Expected one valid dbd cookie/);
+  });
+});
+
+it('reads a double-quoted Cookie header alongside a User-Agent', () => {
+  const cmd = "curl 'https://team.slack.com/api/test' --header \"Cookie: d=xoxd-test; dbd=opaque\" -A 'Browser/1' --data 'token=xoxc-test'";
+  expect(parseCurlCommand(cmd)).toMatchObject({ dbd: 'opaque', userAgent: 'Browser/1' });
+});
