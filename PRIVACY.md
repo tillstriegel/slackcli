@@ -1,6 +1,6 @@
 # SlackCLI privacy fork
 
-Version `0.13.0-till.2` identifies this fork. It keeps regular Slack reads,
+Version `0.13.0-till.3` identifies this fork. It keeps regular Slack reads,
 searches, messages and files. Requested Slack operations send credentials and
 request data to Slack; results can contain private data on stdout. This is not
 a promise of zero data egress. No real Slack account was used to test this fork.
